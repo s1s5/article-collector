@@ -349,6 +349,20 @@ fn generic_day(line: &str, year: u16, month: u8) -> Option<u8> {
         return Some(if y == year && mo == month { d } else { 0 });
     }
 
+    // Sep 1 / Sept. 1 / Sept 1 — 英語のニュース索引は略記が多い。
+    // 実測 2008-09: `onthisday.com` は `[Sep 1](url) 説明` 形式で、
+    // フル月名だけを見る実装では 1 件も拾えなかった（11,415 字の本文が丸ごと無駄に）。
+    static ABBR: OnceLock<regex::Regex> = OnceLock::new();
+    let abbr = ABBR.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\.?\s+(\d{1,2})\b")
+            .expect("abbr month")
+    });
+    if let Some(c) = abbr.captures(line) {
+        let mo = month_from_abbr(&c[1].to_ascii_lowercase());
+        let d: u8 = c[2].parse().unwrap_or(0);
+        return Some(if mo == month { d } else { 0 });
+    }
+
     // April 1, 2007 / April 1
     let name = en_month_name(month);
     if let Some(pos) = find_month_name(line, name) {
@@ -366,6 +380,24 @@ fn generic_day(line: &str, year: u16, month: u8) -> Option<u8> {
     None
 }
 
+fn month_from_abbr(a: &str) -> u8 {
+    match a {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" | "sept" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => 0,
+    }
+}
+
  fn find_month_name(line: &str, name: &str) -> Option<usize> {
     line.to_lowercase().find(&name.to_lowercase())
 }
@@ -379,6 +411,16 @@ mod generic_tests {
         let doc = "2007年4月1日 何かあった。\n2007年4月2日 別のことがあった。\n";
         let s = slice_generic(doc, 2007, 4).expect("slice");
         assert_eq!(s.blocks.len(), 2);
+        assert_eq!(s.blocks[0].day, Some(1));
+        assert_eq!(s.blocks[1].day, Some(2));
+    }
+
+    #[test]
+    fn picks_abbreviated_month_with_link() {
+        // onthisday.com の実形式（2008-09）。
+        let doc = "  * [Sep 1](https://www.onthisday.com/date/2008/september/1) Something happened\n  * [Sep 2](https://www.onthisday.com/date/2008/september/2) Another thing\n  * [Oct 3](https://example.com) Other month\n";
+        let s = slice_generic(doc, 2008, 9).expect("slice");
+        assert_eq!(s.blocks.len(), 2, "10月は除外される");
         assert_eq!(s.blocks[0].day, Some(1));
         assert_eq!(s.blocks[1].day, Some(2));
     }
