@@ -1,3 +1,7 @@
 /target
 /thoughts
 /data
+
+# Python bytecode
+__pycache__/
+*.pyc
