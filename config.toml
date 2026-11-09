@@ -37,3 +37,19 @@ target_urls = 12
 max_search_urls = 8
 # 英語の Portal:Current events を候補に含めるか（既定 false）
 with_portal = false
+
+[expectations]
+db_path           = "data/expectations/expectations.db"
+raw_dir           = "data/expectations/raw"
+derived_dir       = "data/expectations/derived"
+# 実測: 1.5 秒×7 で HTTP 000 が約2分続いた。6 秒で 30 銘柄を安定して通せる。
+cdx_interval_ms   = 6000
+fetch_interval_ms = 1500
+http_timeout_sec  = 25
+# 403 対策。失敗したら nasdaq_ef にフォールバック
+zacks_retry       = 2
+# 04-free-path.md §2.2 と同じ 30 銘柄
+us_tickers = ["aapl","axp","ba","bac","cat","csco","cvx","dis","ge","gs",
+              "hd","ibm","intc","jnj","jpm","ko","mcd","mmm","mrk","msft",
+              "nke","orcl","pfe","pg","qcom","t","txn","vz","wmt","xom"]
+jp_tickers = ["7203","6758","9984","8306","4502","6902"]

@@ -74,6 +74,48 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// アナリスト・コンセンサスの収集（分岐D）
+    Expectations {
+        #[command(subcommand)]
+        cmd: ExpectationsCmd,
+    },
+}
+
+/// `expectations` 配下のサブコマンド。既存の収集経路とは独立している。
+#[derive(Subcommand, Debug)]
+pub enum ExpectationsCmd {
+    /// スキーマを作る（冪等）
+    Init,
+    /// Wayback を走査して L0 → L1
+    Backfill {
+        /// カンマ区切りの銘柄。省略時は設定の銘柄すべて
+        #[arg(long)]
+        ticker: Option<String>,
+        #[arg(long, default_value = "us")]
+        market: String,
+        #[arg(long, default_value = "2003")]
+        from: String,
+        #[arg(long, default_value = "2016")]
+        to: String,
+        /// L0 キャッシュを無視して取り直す
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// 今日ぶんの日次スナップショット
+    Snapshot {
+        #[arg(long, default_value = "us")]
+        market: String,
+    },
+    /// L1 → L2（2-1〜2-4 の JSONL）
+    Derive {
+        #[arg(long)]
+        indicator: String,
+    },
+    /// 進捗を表示する（読み取りのみ）
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[cfg(test)]
@@ -131,6 +173,55 @@ mod tests {
         match cli.cmd {
             Cmd::Status { json } => assert!(json),
             _ => panic!("expected status"),
+        }
+    }
+
+    #[test]
+    fn parses_expectations_init() {
+        let cli =
+            Cli::try_parse_from(["article-collector", "expectations", "init"]).expect("parses");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Expectations {
+                cmd: ExpectationsCmd::Init
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_expectations_status_json() {
+        let cli = Cli::try_parse_from(["article-collector", "expectations", "status", "--json"])
+            .expect("parses");
+        match cli.cmd {
+            Cmd::Expectations {
+                cmd: ExpectationsCmd::Status { json },
+            } => assert!(json),
+            _ => panic!("expected expectations status"),
+        }
+    }
+
+    #[test]
+    fn parses_expectations_backfill_defaults() {
+        let cli =
+            Cli::try_parse_from(["article-collector", "expectations", "backfill"]).expect("parses");
+        match cli.cmd {
+            Cmd::Expectations {
+                cmd:
+                    ExpectationsCmd::Backfill {
+                        ticker,
+                        market,
+                        from,
+                        to,
+                        refresh,
+                    },
+            } => {
+                assert!(ticker.is_none());
+                assert_eq!(market, "us");
+                assert_eq!(from, "2003");
+                assert_eq!(to, "2016");
+                assert!(!refresh);
+            }
+            _ => panic!("expected expectations backfill"),
         }
     }
 }

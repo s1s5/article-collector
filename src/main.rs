@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod dedup;
 mod discover;
+mod expectations;
 mod fetch;
 mod ledger;
 mod map;
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use cli::{Cli, Cmd};
+use cli::{Cli, Cmd, ExpectationsCmd};
 use config::Config;
 use unit::{iter_range, langs_of, parse_year_month, Lang, UnitKey};
 
@@ -404,6 +405,49 @@ fn run_status(cfg: &Config, json: bool) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `expectations` サブコマンド。既存の収集経路とは独立している。
+fn run_expectations(cfg: &Config, cmd: ExpectationsCmd) -> Result<bool, String> {
+    let exp = &cfg.expectations;
+    let err = |e: anyhow::Error| e.to_string();
+
+    match cmd {
+        ExpectationsCmd::Init => {
+            let path = expectations::run_init(exp).map_err(err)?;
+            println!("initialized {}", path.display());
+        }
+        ExpectationsCmd::Status { json } => {
+            let counts = expectations::run_status(exp).map_err(err)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&counts).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("raw_snapshot:    {}", counts.raw_snapshot);
+                println!("estimate_point:  {}", counts.estimate_point);
+                println!("revision_count:  {}", counts.revision_count);
+                println!("ticker_identity: {}", counts.ticker_identity);
+                println!("split_factor:    {}", counts.split_factor);
+            }
+        }
+        ExpectationsCmd::Backfill {
+            ticker,
+            market,
+            from,
+            to,
+            refresh,
+        } => expectations::run_backfill(exp, ticker.as_deref(), &market, &from, &to, refresh)
+            .map_err(err)?,
+        ExpectationsCmd::Snapshot { market } => {
+            expectations::run_snapshot(exp, &market).map_err(err)?
+        }
+        ExpectationsCmd::Derive { indicator } => {
+            expectations::run_derive(exp, &indicator).map_err(err)?
+        }
+    }
+    Ok(true)
+}
+
 fn dispatch(cli: Cli) -> Result<bool, String> {
     let cfg = if cli.config.exists() {
         config::load(Some(&cli.config))?
@@ -453,6 +497,7 @@ fn dispatch(cli: Cli) -> Result<bool, String> {
             json,
         } => run_verify(&cfg, unit.as_deref(), from.as_deref(), to.as_deref(), &lang, json),
         Cmd::Status { json } => run_status(&cfg, json),
+        Cmd::Expectations { cmd } => run_expectations(&cfg, cmd),
     }
 }
 

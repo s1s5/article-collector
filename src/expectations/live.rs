@@ -1,0 +1,447 @@
+//! 日次スナップショットの取得（L0 キャッシュ）。
+//!
+//! 米国は 4 ソースを 1 銘柄ずつ順に叩く。**間隔はソースをまたいで空ける**
+//! （`fetch_interval_ms`）。Zacks は 403 を返すことがあるため、
+//! `zacks_retry` 回までリトライする。それでも駄目なら同じ銘柄の
+//! `nasdaq_ef` が代替になる（4 ソースは独立に取得するので、
+//! 1 ソースの失敗で他が止まることはない）。
+//!
+//! 日本（東証）は stockanalysis の `quote/tyo/{code}` だけを使う。
+//! **`source` 名は米国と同じ `stockanalysis`** で、区別はティッカー（`7203`）と
+//! 通貨（`JPY`）で付ける（プラン §6-1）。
+//!
+//! パースは [`super::parse_live`] の責務。ここは body と HTTP 状態を返すだけ。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use regex::Regex;
+
+/// ブラウザに近い UA。Zacks は既定 UA だと 403 になりやすい（実測）。
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// 日次で取得するソース。`as_str` が `raw_snapshot.source` の値になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Zacks,
+    NasdaqEarningsForecast,
+    NasdaqEstimateMomentum,
+    StockAnalysis,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zacks => "zacks",
+            Self::NasdaqEarningsForecast => "nasdaq_ef",
+            Self::NasdaqEstimateMomentum => "nasdaq_em",
+            Self::StockAnalysis => "stockanalysis",
+        }
+    }
+
+    /// L0 キャッシュの拡張子。
+    fn extension(self) -> &'static str {
+        match self {
+            Self::NasdaqEarningsForecast | Self::NasdaqEstimateMomentum => "json",
+            Self::Zacks | Self::StockAnalysis => "html",
+        }
+    }
+
+    fn wants_json(self) -> bool {
+        matches!(
+            self,
+            Self::NasdaqEarningsForecast | Self::NasdaqEstimateMomentum
+        )
+    }
+
+    /// 東証の銘柄を取得できるソースか。現状は stockanalysis だけ。
+    ///
+    /// 東証のページは無料で見えるのが当年 1 期ぶんだけという制約はあるが、
+    /// Zacks / Nasdaq は日本株を同じ形では返さないため、代替が無い。
+    pub fn supports_tyo(self) -> bool {
+        matches!(self, Self::StockAnalysis)
+    }
+
+    /// 東証（`quote/tyo/{code}`）の URL。未対応ソースは `None`。
+    pub fn url_tyo(self, code: &str) -> Option<String> {
+        if !self.supports_tyo() {
+            return None;
+        }
+        Some(format!(
+            "https://stockanalysis.com/quote/tyo/{}/forecast/",
+            code.trim().to_ascii_lowercase()
+        ))
+    }
+
+    fn url(self, ticker: &str) -> String {
+        match self {
+            Self::Zacks => format!(
+                "https://www.zacks.com/stock/quote/{}/detailed-earning-estimates",
+                ticker.to_ascii_uppercase()
+            ),
+            Self::NasdaqEarningsForecast => format!(
+                "https://api.nasdaq.com/api/analyst/{}/earnings-forecast",
+                ticker.to_ascii_uppercase()
+            ),
+            Self::NasdaqEstimateMomentum => format!(
+                "https://api.nasdaq.com/api/analyst/{}/estimate-momentum",
+                ticker.to_ascii_uppercase()
+            ),
+            Self::StockAnalysis => format!(
+                "https://stockanalysis.com/stocks/{}/forecast/",
+                ticker.to_ascii_lowercase()
+            ),
+        }
+    }
+}
+
+/// 取得順。Zacks を先に試し、失敗しても後続の Nasdaq が埋める。
+pub const ALL_SOURCES: [Source; 4] = [
+    Source::Zacks,
+    Source::NasdaqEarningsForecast,
+    Source::NasdaqEstimateMomentum,
+    Source::StockAnalysis,
+];
+
+/// 東証の取得順。stockanalysis の 1 ソースしか無い。
+pub const TYO_SOURCES: [Source; 1] = [Source::StockAnalysis];
+
+/// 取得した 1 ページ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub source: Source,
+    pub url: String,
+    pub body: String,
+    pub http_status: u16,
+    /// L0 キャッシュのパス。
+    pub path: PathBuf,
+}
+
+/// 4 ソースへの HTTP クライアント。間隔と Zacks のリトライを持つ。
+pub struct Fetcher {
+    client: reqwest::Client,
+    raw_dir: PathBuf,
+    interval: Duration,
+    zacks_retry: u32,
+    last_fetch: Option<Instant>,
+}
+
+impl Fetcher {
+    pub fn new(
+        raw_dir: impl Into<PathBuf>,
+        interval: Duration,
+        timeout: Duration,
+        zacks_retry: u32,
+    ) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .context("build live http client")?;
+        Ok(Self {
+            client,
+            raw_dir: raw_dir.into(),
+            interval,
+            zacks_retry,
+            last_fetch: None,
+        })
+    }
+
+    /// 1 ソースを取得する（米国）。
+    ///
+    /// - 2xx 以外でも body を保存して返す（呼び出し側が `parse_status='failed'`
+    ///   として記録する）。
+    /// - Zacks だけ `zacks_retry` 回まで再試行する。
+    pub async fn fetch(&mut self, source: Source, ticker: &str) -> Result<Fetched> {
+        let url = source.url(ticker);
+        self.fetch_url(source, ticker, url).await
+    }
+
+    /// 1 ソースを取得する（東証）。`supports_tyo` が false のソースはエラー。
+    pub async fn fetch_tyo(&mut self, source: Source, code: &str) -> Result<Fetched> {
+        let url = source
+            .url_tyo(code)
+            .with_context(|| format!("{} は東証に未対応", source.as_str()))?;
+        self.fetch_url(source, code, url).await
+    }
+
+    async fn fetch_url(&mut self, source: Source, ticker: &str, url: String) -> Result<Fetched> {
+        let retries = if source == Source::Zacks {
+            self.zacks_retry
+        } else {
+            0
+        };
+        let attempts = retries + 1;
+
+        for attempt in 1..=attempts {
+            self.throttle().await;
+            match self.request(source, ticker, &url).await {
+                Ok(fetched) if fetched.http_status == 200 => return Ok(fetched),
+                Ok(fetched) => {
+                    if attempt == attempts {
+                        return Ok(fetched);
+                    }
+                    eprintln!(
+                        "{ticker} {}: HTTP {}、リトライ {}/{}",
+                        source.as_str(),
+                        fetched.http_status,
+                        attempt,
+                        retries
+                    );
+                }
+                Err(error) => {
+                    if attempt == attempts {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "{ticker} {}: {error:#}、リトライ {}/{}",
+                        source.as_str(),
+                        attempt,
+                        retries
+                    );
+                }
+            }
+        }
+        // `attempts >= 1` なので到達しない。到達したら設定の誤り。
+        anyhow::bail!("{ticker} {}: リトライ回数が不正", source.as_str())
+    }
+
+    async fn request(&self, source: Source, ticker: &str, url: &str) -> Result<Fetched> {
+        let mut request = self.client.get(url);
+        if source.wants_json() {
+            request = request.header(reqwest::header::ACCEPT, "application/json");
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("fetch {url}"))?;
+        let http_status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .with_context(|| format!("read {url}"))?;
+        let path = save_body(&self.raw_dir, source, ticker, &body)?;
+        Ok(Fetched {
+            source,
+            url: url.to_owned(),
+            body,
+            http_status,
+            path,
+        })
+    }
+
+    async fn throttle(&mut self) {
+        if let Some(previous) = self.last_fetch {
+            let elapsed = previous.elapsed();
+            if elapsed < self.interval {
+                tokio::time::sleep(self.interval - elapsed).await;
+            }
+        }
+        self.last_fetch = Some(Instant::now());
+    }
+}
+
+/// `{raw_dir}/{source}/{YYYY}/{MM}/{ticker}_{YYYYMMDD_HHMMSS}.{html|json}` に保存する。
+fn save_body(raw_dir: &Path, source: Source, ticker: &str, body: &str) -> Result<PathBuf> {
+    let now = chrono::Local::now();
+    let ticker = ticker.trim().to_ascii_lowercase();
+    let dir = raw_dir
+        .join(source.as_str())
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string());
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join(format!(
+        "{}_{}.{}",
+        ticker,
+        now.format("%Y%m%d_%H%M%S"),
+        source.extension()
+    ));
+    fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// `content_hash` 用の指紋。**生 body の sha256 ではない。**
+///
+/// Zacks は `<meta name="date">` / `last-modified` と Incapsula の nonce が
+/// 毎回変わる。stockanalysis は埋め込み JSON の `lastUpdated` が変わる。
+/// そのままハッシュすると「同じ内容」を再取得のたびに別スナップショットとして
+/// 数えてしまうため、既知の揮発部分だけ落としてから sha256 を取る。
+/// 数値や表が変わればハッシュも変わる（＝新しい観測として残る）。
+pub fn content_fingerprint(source: Source, body: &str) -> String {
+    let normalized = match source {
+        Source::Zacks => normalize_zacks(body),
+        Source::StockAnalysis => {
+            // `lastChecked` は数値のことも文字列（`"1794184284824"`）のこともある。
+            // 東証のページは文字列で返すため、引用符ごと落とす（米国の本文には
+            // 引用符が無いので、この正規表現を広げても米国の指紋は変わらない）。
+            static VOLATILE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+                Regex::new(r#"(lastUpdated|lastChecked):"?\d+"?"#).expect("静的な正規表現")
+            });
+            VOLATILE.replace_all(body, "$1:0").into_owned()
+        }
+        Source::NasdaqEarningsForecast | Source::NasdaqEstimateMomentum => body.to_owned(),
+    };
+    sha256_hex(normalized.as_bytes())
+}
+
+fn normalize_zacks(body: &str) -> String {
+    static FORGOT_LINK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"forgot\.php\?continue_to=[^"]*"#).expect("静的な正規表現")
+    });
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        let volatile = line.contains("name=\"date\"")
+            || line.contains("name=\"last-modified\"")
+            || line.contains("http-equiv=\"last-modified\"")
+            // Incapsula の beacon はリクエストごとに有無と nonce が変わる。
+            || line.contains("_Incapsula_Resource");
+        if volatile {
+            continue;
+        }
+        out.push_str(&FORGOT_LINK.replace_all(line, "forgot.php"));
+        out.push('\n');
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_names_match_schema_vocabulary() {
+        let names: Vec<&str> = ALL_SOURCES.iter().map(|source| source.as_str()).collect();
+        assert_eq!(names, ["zacks", "nasdaq_ef", "nasdaq_em", "stockanalysis"]);
+    }
+
+    #[test]
+    fn source_urls_use_expected_markets() {
+        assert_eq!(
+            Source::Zacks.url("aapl"),
+            "https://www.zacks.com/stock/quote/AAPL/detailed-earning-estimates"
+        );
+        assert_eq!(
+            Source::NasdaqEarningsForecast.url("aapl"),
+            "https://api.nasdaq.com/api/analyst/AAPL/earnings-forecast"
+        );
+        assert_eq!(
+            Source::NasdaqEstimateMomentum.url("msft"),
+            "https://api.nasdaq.com/api/analyst/MSFT/estimate-momentum"
+        );
+        assert_eq!(
+            Source::StockAnalysis.url("AAPL"),
+            "https://stockanalysis.com/stocks/aapl/forecast/"
+        );
+    }
+
+    /// 東証の URL は `quote/tyo/{code}`。stockanalysis だけが対応する。
+    #[test]
+    fn tyo_url_is_quote_tyo_and_only_stockanalysis() {
+        assert_eq!(
+            Source::StockAnalysis.url_tyo("7203").as_deref(),
+            Some("https://stockanalysis.com/quote/tyo/7203/forecast/")
+        );
+        assert_eq!(
+            Source::StockAnalysis.url_tyo(" 6758 ").as_deref(),
+            Some("https://stockanalysis.com/quote/tyo/6758/forecast/")
+        );
+        for source in [
+            Source::Zacks,
+            Source::NasdaqEarningsForecast,
+            Source::NasdaqEstimateMomentum,
+        ] {
+            assert!(!source.supports_tyo(), "{} は東証に未対応", source.as_str());
+            assert_eq!(source.url_tyo("7203"), None);
+        }
+        assert_eq!(TYO_SOURCES, [Source::StockAnalysis]);
+    }
+
+    /// Zacks の揮発部分（取得時刻・nonce）だけを落とし、表の値は残す。
+    #[test]
+    fn zacks_fingerprint_ignores_volatile_metadata() {
+        let first = r#"<html>
+<meta name="date" content="Mon, 09 Nov 2026 01:58:55" />
+<meta name="last-modified" content="Mon, 09 Nov 2026 01:58:55;" />
+<script src="/_Incapsula_Resource?SWJIYLWA=abc&ns=1&cb=205758669" async></script>
+<td>2.96</td>
+</html>"#;
+        let second = r#"<html>
+<meta name="date" content="Mon, 09 Nov 2026 02:00:31" />
+<meta name="last-modified" content="Mon, 09 Nov 2026 02:00:31;" />
+<script src="/_Incapsula_Resource?SWJIYLWA=abc&ns=2&cb=642516405" async></script>
+<td>2.96</td>
+</html>"#;
+        assert_eq!(
+            content_fingerprint(Source::Zacks, first),
+            content_fingerprint(Source::Zacks, second)
+        );
+
+        let changed = second.replace("<td>2.96</td>", "<td>2.97</td>");
+        assert_ne!(
+            content_fingerprint(Source::Zacks, first),
+            content_fingerprint(Source::Zacks, &changed)
+        );
+    }
+
+    /// stockanalysis の `lastUpdated` は取得のたびに動く。値を変えれば別物。
+    #[test]
+    fn stockanalysis_fingerprint_ignores_update_timestamps() {
+        let first =
+            r#"priceTargets:{avg:339.04},lastUpdated:1793969466940,lastChecked:1793971801934"#;
+        let second =
+            r#"priceTargets:{avg:339.04},lastUpdated:1793999999999,lastChecked:1793999999999"#;
+        assert_eq!(
+            content_fingerprint(Source::StockAnalysis, first),
+            content_fingerprint(Source::StockAnalysis, second)
+        );
+        let changed = second.replace("339.04", "340.00");
+        assert_ne!(
+            content_fingerprint(Source::StockAnalysis, first),
+            content_fingerprint(Source::StockAnalysis, &changed)
+        );
+    }
+
+    /// 東証のページは `lastChecked` を文字列で返す。引用符付きでも落とす。
+    #[test]
+    fn stockanalysis_fingerprint_ignores_quoted_timestamps() {
+        let first = r#"estimatesCharts:{eps:{"2027-03-31":{no:16,avg:312.73836,low:290.1,high:344.48}}},lastUpdated:1793958368923,lastChecked:"1794184284824""#;
+        let second = r#"estimatesCharts:{eps:{"2027-03-31":{no:16,avg:312.73836,low:290.1,high:344.48}}},lastUpdated:1794958368923,lastChecked:"1794184999999""#;
+        assert_eq!(
+            content_fingerprint(Source::StockAnalysis, first),
+            content_fingerprint(Source::StockAnalysis, second)
+        );
+
+        // 予想値が変われば別の観測。
+        let changed = first.replace("312.73836", "313.0");
+        assert_ne!(
+            content_fingerprint(Source::StockAnalysis, first),
+            content_fingerprint(Source::StockAnalysis, &changed)
+        );
+    }
+
+    #[test]
+    fn save_body_uses_source_year_month_and_timestamp() -> Result<()> {
+        let dir = std::env::temp_dir().join("article-collector-tests/live");
+        let _ = fs::remove_dir_all(&dir);
+        let path = save_body(&dir, Source::NasdaqEarningsForecast, "AAPL", "{}")?;
+        assert!(path.starts_with(dir.join("nasdaq_ef")));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("json"));
+        assert_eq!(fs::read_to_string(&path)?, "{}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

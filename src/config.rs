@@ -10,6 +10,7 @@ pub struct Config {
     pub store: StoreCfg,
     pub search: SearchCfg,
     pub discover: DiscoverCfg,
+    pub expectations: ExpectationsCfg,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -83,6 +84,26 @@ pub struct DiscoverCfg {
     /// 年記事だけで下限 30 に届かない月は Expand が救う。
     /// 品質を優先するなら `true` に戻す。
     pub with_portal: bool,
+}
+
+/// アナリスト・コンセンサス収集（分岐D）の設定。
+///
+/// `article-collector expectations` だけが読む。既存の収集経路は見ない。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExpectationsCfg {
+    pub db_path: String,
+    pub raw_dir: String,
+    pub derived_dir: String,
+    /// CDX へのリクエスト間隔。実測: 1.5 秒×7 で HTTP 000 が約 2 分続いた。
+    pub cdx_interval_ms: u64,
+    pub fetch_interval_ms: u64,
+    pub http_timeout_sec: u64,
+    /// Zacks の 403 対策。失敗したら nasdaq_ef にフォールバックする。
+    pub zacks_retry: u32,
+    /// バックフィル対象の米国銘柄。`04-free-path.md` §2.2 の 30 銘柄と同じ。
+    pub us_tickers: Vec<String>,
+    pub jp_tickers: Vec<String>,
 }
 
 impl Default for LlmCfg {
@@ -167,6 +188,33 @@ impl Default for DiscoverCfg {
     }
 }
 
+impl Default for ExpectationsCfg {
+    fn default() -> Self {
+        Self {
+            db_path: "data/expectations/expectations.db".to_owned(),
+            raw_dir: "data/expectations/raw".to_owned(),
+            derived_dir: "data/expectations/derived".to_owned(),
+            // 実測: 1.5 秒×7 で HTTP 000 が約 2 分続いた。6 秒で 30 銘柄を安定して通せる。
+            cdx_interval_ms: 6000,
+            fetch_interval_ms: 1500,
+            http_timeout_sec: 25,
+            zacks_retry: 2,
+            // プラン §6 の 30 銘柄。重複していた `mmm` を除き、
+            // 04-free-path §2.2 にある `qcom` を入れて 30 個にそろえた。
+            us_tickers: [
+                "aapl", "axp", "ba", "bac", "cat", "csco", "cvx", "dis", "ge", "gs", "hd", "ibm",
+                "intc", "jnj", "jpm", "ko", "mcd", "mmm", "mrk", "msft", "nke", "orcl", "pfe",
+                "pg", "qcom", "t", "txn", "vz", "wmt", "xom",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            jp_tickers: ["7203", "6758", "9984", "8306", "4502", "6902"]
+                .map(str::to_owned)
+                .to_vec(),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -177,6 +225,7 @@ impl Default for Config {
             store: StoreCfg::default(),
             search: SearchCfg::default(),
             discover: DiscoverCfg::default(),
+            expectations: ExpectationsCfg::default(),
         }
     }
 }
@@ -261,5 +310,30 @@ mod tests {
     #[test]
     fn rejects_malformed_toml() {
         assert!(toml::from_str::<Config>("[llm\n").is_err());
+    }
+
+    #[test]
+    fn expectations_defaults_match_plan() {
+        let c = Config::default().expectations;
+        assert_eq!(c.db_path, "data/expectations/expectations.db");
+        assert_eq!(c.cdx_interval_ms, 6000);
+        assert_eq!(c.fetch_interval_ms, 1500);
+        assert_eq!(c.http_timeout_sec, 25);
+        assert_eq!(c.zacks_retry, 2);
+        assert_eq!(c.jp_tickers.len(), 6);
+        assert_eq!(c.us_tickers.len(), 30);
+        let unique: std::collections::BTreeSet<&String> = c.us_tickers.iter().collect();
+        assert_eq!(unique.len(), 30, "us_tickers must not contain duplicates");
+    }
+
+    #[test]
+    fn parses_expectations_section() -> Result<(), String> {
+        let text = "[expectations]\nzacks_retry = 3\nus_tickers = [\"aapl\"]\n";
+        let c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        assert_eq!(c.expectations.zacks_retry, 3);
+        assert_eq!(c.expectations.us_tickers, vec!["aapl".to_owned()]);
+        // 指定の無いキーは既定で埋まる
+        assert_eq!(c.expectations.db_path, "data/expectations/expectations.db");
+        Ok(())
     }
 }
