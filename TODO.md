@@ -52,13 +52,17 @@
 
 ### 2.2 未実装
 
-**`[ ]` P1: 日次スナップショットの自動化**
+**`[~]` P1: 日次スナップショットの自動化**
 
-今は手動実行。**日本は「今日から貯める」以外に経路が無い**ので、止まると永久に欠損する。
+`expectations tick` を毎時実行する。**日本は「今日から貯める」以外に経路が無い**ので、
+止まると永久に欠損する（過去日は `missed` として残すだけで、再取得はできない）。
 
-- [ ] `automations` で毎営業日 1 回（例: JST 18:00）に `snapshot --market us,jp`
-- [ ] 失敗時に気づける仕組み（連続失敗で通知）
-- [ ] 休場日（米国 Thanks Giving / 日本 年末年始）の扱いを決める
+- [x] `expectations tick`（毎時・差分・欠測台帳）を実装。systemd user timer を
+      duet3 の `~/.config/systemd/user/` に設置し、`enable --now` 済み。
+      **本番は duet3（aarch64）**、バイナリは dev の `cargo zigbuild` で生成し、
+      duet3 ではビルドしない（`ARTICLE_COLLECTOR_SKIP_BUILD=1`）。dev の timer は停止 + mask 済み
+- [ ] 失敗時に気づける仕組み（`last_tick.json` とログは出る。通知は未実装）
+- [~] 休場日は「平日のみ実行」で運用中。祝日は未処理（同内容は指紋で弾けるが、無駄な通信は残る）
 
 **`[ ]` P1: 分割調整**
 

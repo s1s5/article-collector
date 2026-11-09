@@ -21,9 +21,10 @@ use crate::expectations::model::{EstimatePoint, RawSnapshot, RevisionCount};
 /// 1: P2 の初版（`period_type` が一意制約に無い）
 /// 2: `estimate_point` / `revision_count` の一意制約に `period_type` を追加
 /// 3: `estimate_point` / `revision_count` に `fiscal_period_estimated` を追加
-pub const SCHEMA_VERSION: i64 = 3;
+/// 4: 日次ティックの台帳（`snapshot_day` / `snapshot_unit` / `snapshot_state`）
+pub const SCHEMA_VERSION: i64 = 4;
 
-/// 5 テーブル + 1 インデックス。`IF NOT EXISTS` を付けて `init` を冪等にする。
+/// 既存 5 テーブル + 日次台帳 3 テーブル。`IF NOT EXISTS` で `init` を冪等にする。
 const SCHEMA: &str = r#"
 -- 生スナップショット。取得したという事実を必ず1行残す
 CREATE TABLE IF NOT EXISTS raw_snapshot (
@@ -101,10 +102,43 @@ CREATE TABLE IF NOT EXISTS split_factor (
   source     TEXT NOT NULL,
   PRIMARY KEY (ticker, ex_date)
 );
+
+-- 日次ティックの日レベル台帳。1 日 1 市場 1 行。
+CREATE TABLE IF NOT EXISTS snapshot_day (
+  run_date    TEXT NOT NULL,          -- 'YYYY-MM-DD'（Asia/Tokyo）
+  market      TEXT NOT NULL,          -- 'us'|'jp'
+  status      TEXT NOT NULL,          -- 'pending'|'partial'|'ok'|'missed'
+  started_at  TEXT,
+  finished_at TEXT,
+  note        TEXT,
+  PRIMARY KEY (run_date, market)
+);
+
+-- 日次ティックのユニット台帳。差分実行と再開の最小単位。
+CREATE TABLE IF NOT EXISTS snapshot_unit (
+  run_date    TEXT NOT NULL,
+  market      TEXT NOT NULL,
+  ticker      TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  status      TEXT NOT NULL,          -- 'ok'|'partial'|'failed'
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_http   INTEGER,
+  last_error  TEXT,
+  first_ok_at TEXT,
+  last_try_at TEXT NOT NULL,
+  PRIMARY KEY (run_date, market, ticker, source)
+);
+CREATE INDEX IF NOT EXISTS ix_su_date ON snapshot_unit(run_date, market, status);
+
+-- tick をまたいで保持する単一行 state。
+CREATE TABLE IF NOT EXISTS snapshot_state (
+  key   TEXT PRIMARY KEY,             -- 'last_seen_date'
+  value TEXT NOT NULL
+);
 "#;
 
-/// 5 テーブルの行数とスキーマ版。
-#[derive(Debug, Clone, Default, Serialize)]
+/// 各テーブルの行数とスキーマ版。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     /// `PRAGMA user_version`。未 init なら 0。
     pub schema_version: i64,
@@ -256,6 +290,305 @@ fn table_count(conn: &Connection, table: &str) -> Result<i64> {
             row.get(0)
         })?,
     )
+}
+
+/// `snapshot_day.status` の語彙。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayStatus {
+    Pending,
+    Partial,
+    Ok,
+    Missed,
+}
+
+impl DayStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Partial => "partial",
+            Self::Ok => "ok",
+            Self::Missed => "missed",
+        }
+    }
+}
+
+/// `snapshot_day` の 1 行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDay {
+    pub run_date: String,
+    pub market: String,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub note: Option<String>,
+}
+
+impl SnapshotDay {
+    pub fn new(run_date: &str, market: &str, status: DayStatus) -> Self {
+        Self {
+            run_date: run_date.to_owned(),
+            market: market.to_owned(),
+            status: status.as_str().to_owned(),
+            started_at: None,
+            finished_at: None,
+            note: None,
+        }
+    }
+}
+
+/// `snapshot_unit` の 1 行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotUnit {
+    pub run_date: String,
+    pub market: String,
+    pub ticker: String,
+    pub source: String,
+    pub status: String,
+    pub attempts: i64,
+    pub last_http: Option<i64>,
+    pub last_error: Option<String>,
+    pub first_ok_at: Option<String>,
+    pub last_try_at: String,
+}
+
+impl SnapshotUnit {
+    pub fn new(
+        run_date: &str,
+        market: &str,
+        ticker: &str,
+        source: &str,
+        last_try_at: &str,
+    ) -> Self {
+        Self {
+            run_date: run_date.to_owned(),
+            market: market.to_owned(),
+            ticker: ticker.to_owned(),
+            source: source.to_owned(),
+            status: "failed".to_owned(),
+            attempts: 0,
+            last_http: None,
+            last_error: None,
+            first_ok_at: None,
+            last_try_at: last_try_at.to_owned(),
+        }
+    }
+}
+
+/// 日レベル台帳を upsert する。`started_at` は最初の値を保つ。
+pub fn upsert_day(conn: &Connection, day: &SnapshotDay) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO snapshot_day (run_date, market, status, started_at, finished_at, note)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT (run_date, market) DO UPDATE SET
+          status = excluded.status,
+          started_at = COALESCE(snapshot_day.started_at, excluded.started_at),
+          finished_at = COALESCE(excluded.finished_at, snapshot_day.finished_at),
+          note = excluded.note
+        "#,
+        params![
+            day.run_date,
+            day.market,
+            day.status,
+            day.started_at,
+            day.finished_at,
+            day.note,
+        ],
+    )
+    .context("upsert snapshot_day")?;
+    Ok(())
+}
+
+/// ユニット台帳を upsert する。`first_ok_at` は最初の成功時刻を保つ。
+pub fn upsert_unit(conn: &Connection, unit: &SnapshotUnit) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO snapshot_unit (
+          run_date, market, ticker, source, status, attempts,
+          last_http, last_error, first_ok_at, last_try_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT (run_date, market, ticker, source) DO UPDATE SET
+          status = excluded.status,
+          attempts = excluded.attempts,
+          last_http = excluded.last_http,
+          last_error = excluded.last_error,
+          first_ok_at = COALESCE(snapshot_unit.first_ok_at, excluded.first_ok_at),
+          last_try_at = excluded.last_try_at
+        "#,
+        params![
+            unit.run_date,
+            unit.market,
+            unit.ticker,
+            unit.source,
+            unit.status,
+            unit.attempts,
+            unit.last_http,
+            unit.last_error,
+            unit.first_ok_at,
+            unit.last_try_at,
+        ],
+    )
+    .context("upsert snapshot_unit")?;
+    Ok(())
+}
+
+/// 指定日の市場状態。行が無ければ `None`。
+pub fn day_status(conn: &Connection, run_date: &str, market: &str) -> Result<Option<String>> {
+    let mut statement = conn
+        .prepare("SELECT status FROM snapshot_day WHERE run_date = ?1 AND market = ?2")
+        .context("prepare day_status")?;
+    let mut rows = statement
+        .query(params![run_date, market])
+        .context("query day_status")?;
+    match rows.next().context("read day_status")? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
+}
+
+/// 指定日の市場の台帳行。
+pub fn select_day(conn: &Connection, run_date: &str, market: &str) -> Result<Option<SnapshotDay>> {
+    let mut statement = conn
+        .prepare(
+            r#"
+            SELECT run_date, market, status, started_at, finished_at, note
+            FROM snapshot_day WHERE run_date = ?1 AND market = ?2
+            "#,
+        )
+        .context("prepare select_day")?;
+    let mut rows = statement
+        .query(params![run_date, market])
+        .context("query select_day")?;
+    match rows.next().context("read select_day")? {
+        Some(row) => Ok(Some(SnapshotDay {
+            run_date: row.get(0)?,
+            market: row.get(1)?,
+            status: row.get(2)?,
+            started_at: row.get(3)?,
+            finished_at: row.get(4)?,
+            note: row.get(5)?,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// 指定日の市場の全ユニット。並びは `ticker, source` で固定する。
+pub fn select_units(conn: &Connection, run_date: &str, market: &str) -> Result<Vec<SnapshotUnit>> {
+    let mut statement = conn
+        .prepare(
+            r#"
+            SELECT run_date, market, ticker, source, status, attempts,
+                   last_http, last_error, first_ok_at, last_try_at
+            FROM snapshot_unit
+            WHERE run_date = ?1 AND market = ?2
+            ORDER BY ticker, source
+            "#,
+        )
+        .context("prepare select_units")?;
+    let rows = statement
+        .query_map(params![run_date, market], |row| {
+            Ok(SnapshotUnit {
+                run_date: row.get(0)?,
+                market: row.get(1)?,
+                ticker: row.get(2)?,
+                source: row.get(3)?,
+                status: row.get(4)?,
+                attempts: row.get(5)?,
+                last_http: row.get(6)?,
+                last_error: row.get(7)?,
+                first_ok_at: row.get(8)?,
+                last_try_at: row.get(9)?,
+            })
+        })
+        .context("select_units")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("read snapshot_unit rows")
+}
+
+/// 欠測日を `missed` として足す。既に `ok` / `partial` の日は上書きしない。
+/// 新しく足したら `true`。
+pub fn mark_missed(conn: &Connection, run_date: &str, market: &str) -> Result<bool> {
+    let changed = conn
+        .execute(
+            r#"
+            INSERT INTO snapshot_day (run_date, market, status, note)
+            VALUES (?1, ?2, ?3, 'tick が実行されなかった日')
+            ON CONFLICT (run_date, market) DO NOTHING
+            "#,
+            params![run_date, market, DayStatus::Missed.as_str()],
+        )
+        .context("insert missed day")?;
+    Ok(changed > 0)
+}
+
+/// 今日より前の `pending` を `missed` に落とす。
+///
+/// ティックが途中で落ちた日は `snapshot_day.status = 'pending'` のまま残る。
+/// 翌日以降のティックでこれを `missed` に昇格させないと、台帳上「実行中」に
+/// 見え続けてしまう。`ok` / `partial` / `missed` は触らない。
+pub fn mark_stale_pending_as_missed(conn: &Connection, today: &str) -> Result<usize> {
+    let changed = conn
+        .execute(
+            r#"
+            UPDATE snapshot_day
+               SET status = 'missed',
+                   note = 'tick が完了しなかった日'
+             WHERE run_date < ?1 AND status = 'pending'
+            "#,
+            [today],
+        )
+        .context("mark stale pending days as missed")?;
+    Ok(changed)
+}
+
+/// `snapshot_state.last_seen_date`。未初期化なら `None`。
+pub fn last_seen_date(conn: &Connection) -> Result<Option<String>> {
+    let mut statement = conn
+        .prepare("SELECT value FROM snapshot_state WHERE key = 'last_seen_date'")
+        .context("prepare last_seen_date")?;
+    let mut rows = statement.query([]).context("query last_seen_date")?;
+    match rows.next().context("read last_seen_date")? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
+}
+
+/// `snapshot_state.last_seen_date` を更新する。
+pub fn set_last_seen_date(conn: &Connection, run_date: &str) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO snapshot_state (key, value) VALUES ('last_seen_date', ?1)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        "#,
+        [run_date],
+    )
+    .context("upsert last_seen_date")?;
+    Ok(())
+}
+
+/// 同じ `(source, ticker, content_hash)` の raw があれば、その `body_path` を返す。
+///
+/// 外側の `Option` は「行があるか」、内側は `body_path` が NULL かどうか。
+/// 行があれば生ファイルを書き直さない判定に使う。
+pub fn find_raw_body_path(
+    conn: &Connection,
+    source: &str,
+    ticker: &str,
+    content_hash: &str,
+) -> Result<Option<Option<String>>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT body_path FROM raw_snapshot \
+             WHERE source = ?1 AND ticker = ?2 AND content_hash = ?3",
+        )
+        .context("prepare find_raw_body_path")?;
+    let mut rows = statement
+        .query(params![source, ticker, content_hash])
+        .context("query find_raw_body_path")?;
+    match rows.next().context("read find_raw_body_path")? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
 }
 
 /// 1 ページ分の書き込み結果。
@@ -657,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn init_creates_five_tables_and_is_idempotent() -> Result<()> {
+    fn init_creates_tables_and_is_idempotent() -> Result<()> {
         let path = temp_db("init.sqlite");
         let _ = std::fs::remove_file(&path);
         let conn = open(&path)?;
@@ -677,6 +1010,9 @@ mod tests {
                 "estimate_point",
                 "raw_snapshot",
                 "revision_count",
+                "snapshot_day",
+                "snapshot_state",
+                "snapshot_unit",
                 "split_factor",
                 "ticker_identity",
             ]
@@ -1005,6 +1341,111 @@ mod tests {
         assert_eq!(counts.estimate_point, 1);
         assert_eq!(counts.revision_count, 1);
 
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// v4 の台帳は同じキーを upsert でき、`first_ok_at` と開始時刻を保つ。
+    #[test]
+    fn snapshot_ledger_is_idempotent_and_keeps_first_success() -> Result<()> {
+        let path = temp_db("ledger.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let conn = open(&path)?;
+        init_schema(&conn)?;
+
+        let mut day = SnapshotDay::new("2026-11-09", "us", DayStatus::Pending);
+        day.started_at = Some("2026-11-09 09:00:00".to_owned());
+        upsert_day(&conn, &day)?;
+        day.status = DayStatus::Partial.as_str().to_owned();
+        day.started_at = Some("2026-11-09 10:00:00".to_owned());
+        upsert_day(&conn, &day)?;
+
+        let stored = select_day(&conn, "2026-11-09", "us")?.expect("day exists");
+        assert_eq!(stored.status, "partial");
+        assert_eq!(stored.started_at.as_deref(), Some("2026-11-09 09:00:00"));
+
+        let mut unit =
+            SnapshotUnit::new("2026-11-09", "us", "aapl", "zacks", "2026-11-09 09:10:00");
+        unit.status = "ok".to_owned();
+        unit.attempts = 1;
+        unit.first_ok_at = Some("2026-11-09 09:10:00".to_owned());
+        upsert_unit(&conn, &unit)?;
+        unit.status = "failed".to_owned();
+        unit.attempts = 2;
+        unit.first_ok_at = Some("2026-11-09 09:30:00".to_owned());
+        upsert_unit(&conn, &unit)?;
+
+        let units = select_units(&conn, "2026-11-09", "us")?;
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].status, "failed");
+        assert_eq!(units[0].attempts, 2);
+        assert_eq!(units[0].first_ok_at.as_deref(), Some("2026-11-09 09:10:00"));
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// 欠測は `missed` を足すだけで、既存の `ok` を上書きしない。
+    #[test]
+    fn mark_missed_does_not_overwrite_existing_day() -> Result<()> {
+        let path = temp_db("missed.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let conn = open(&path)?;
+        init_schema(&conn)?;
+
+        assert!(mark_missed(&conn, "2026-11-07", "us")?);
+        assert!(!mark_missed(&conn, "2026-11-07", "us")?);
+        assert_eq!(
+            day_status(&conn, "2026-11-07", "us")?.as_deref(),
+            Some("missed")
+        );
+
+        let ok = SnapshotDay::new("2026-11-08", "us", DayStatus::Ok);
+        upsert_day(&conn, &ok)?;
+        assert!(!mark_missed(&conn, "2026-11-08", "us")?);
+        assert_eq!(
+            day_status(&conn, "2026-11-08", "us")?.as_deref(),
+            Some("ok")
+        );
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn last_seen_date_roundtrips() -> Result<()> {
+        let path = temp_db("last-seen.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let conn = open(&path)?;
+        init_schema(&conn)?;
+        assert_eq!(last_seen_date(&conn)?, None);
+        set_last_seen_date(&conn, "2026-11-09")?;
+        assert_eq!(last_seen_date(&conn)?.as_deref(), Some("2026-11-09"));
+        set_last_seen_date(&conn, "2026-11-10")?;
+        assert_eq!(last_seen_date(&conn)?.as_deref(), Some("2026-11-10"));
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// 既知の指紋は body_path を返し、無い指紋は `None` を返す。
+    #[test]
+    fn find_raw_body_path_distinguishes_missing_row() -> Result<()> {
+        let path = temp_db("find-raw.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open(&path)?;
+        init_schema(&conn)?;
+        assert_eq!(find_raw_body_path(&conn, "zacks", "aapl", "h")?, None);
+
+        let mut raw = sample_raw("h");
+        raw.source = "zacks".to_owned();
+        raw.body_path = Some("/tmp/x.html.gz".to_owned());
+        let mut points = Vec::new();
+        let mut revisions = Vec::new();
+        insert_page(&mut conn, &raw, &mut points, &mut revisions)?;
+        assert_eq!(
+            find_raw_body_path(&conn, "zacks", "aapl", "h")?,
+            Some(Some("/tmp/x.html.gz".to_owned()))
+        );
         let _ = std::fs::remove_file(&path);
         Ok(())
     }

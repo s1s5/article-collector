@@ -406,7 +406,7 @@ fn run_status(cfg: &Config, json: bool) -> Result<bool, String> {
 }
 
 /// `expectations` サブコマンド。既存の収集経路とは独立している。
-fn run_expectations(cfg: &Config, cmd: ExpectationsCmd) -> Result<bool, String> {
+fn run_expectations(cfg: &Config, cmd: ExpectationsCmd) -> Result<ExitCode, String> {
     let exp = &cfg.expectations;
     let err = |e: anyhow::Error| e.to_string();
 
@@ -441,14 +441,48 @@ fn run_expectations(cfg: &Config, cmd: ExpectationsCmd) -> Result<bool, String> 
         ExpectationsCmd::Snapshot { market } => {
             expectations::run_snapshot(exp, &market).map_err(err)?
         }
+        ExpectationsCmd::Tick {
+            market,
+            derive,
+            max_attempts,
+            dry_run,
+            report,
+            json,
+        } => {
+            let options = expectations::tick::TickOptions {
+                market,
+                derive,
+                max_attempts,
+                dry_run,
+                report,
+                json,
+            };
+            return match expectations::tick::run_tick(exp, &options) {
+                Ok(report) => {
+                    let code = if !options.report
+                        && !options.dry_run
+                        && report.status == "partial"
+                    {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                    Ok(code)
+                }
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    Ok(ExitCode::from(1))
+                }
+            };
+        }
         ExpectationsCmd::Derive { indicator } => {
             expectations::run_derive(exp, &indicator).map_err(err)?
         }
     }
-    Ok(true)
+    Ok(ExitCode::SUCCESS)
 }
 
-fn dispatch(cli: Cli) -> Result<bool, String> {
+fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     let cfg = if cli.config.exists() {
         config::load(Some(&cli.config))?
     } else {
@@ -465,7 +499,8 @@ fn dispatch(cli: Cli) -> Result<bool, String> {
             mode,
         } => tokio::runtime::Runtime::new()
             .map_err(|e| e.to_string())?
-            .block_on(run_discover(&cfg, &from, &to, &lang, rediscover, dry_run, &mode)),
+            .block_on(run_discover(&cfg, &from, &to, &lang, rediscover, dry_run, &mode))
+            .map(exit_code),
         Cmd::Collect {
             unit,
             from,
@@ -488,24 +523,33 @@ fn dispatch(cli: Cli) -> Result<bool, String> {
                 force,
                 rediscover,
                 limit,
-            )),
+            ))
+            .map(exit_code),
         Cmd::Verify {
             unit,
             from,
             to,
             lang,
             json,
-        } => run_verify(&cfg, unit.as_deref(), from.as_deref(), to.as_deref(), &lang, json),
-        Cmd::Status { json } => run_status(&cfg, json),
+        } => run_verify(&cfg, unit.as_deref(), from.as_deref(), to.as_deref(), &lang, json)
+            .map(exit_code),
+        Cmd::Status { json } => run_status(&cfg, json).map(exit_code),
         Cmd::Expectations { cmd } => run_expectations(&cfg, cmd),
+    }
+}
+
+fn exit_code(ok: bool) -> ExitCode {
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");
             ExitCode::from(2)

@@ -96,6 +96,13 @@ cargo run --release -- expectations snapshot --market us
 cargo run --release -- expectations snapshot --market jp
 cargo run --release -- expectations snapshot --market us,jp
 
+# 毎時の自動実行本体（今日の未完了ユニットだけを差分実行）
+cargo run --release -- expectations tick --market us,jp --derive
+
+# 台帳の状態確認（読み取りのみ）
+cargo run --release -- expectations tick --report
+cargo run --release -- expectations tick --dry-run
+
 # 派生: 2-1〜2-4 の JSONL を書き出す
 cargo run --release -- expectations derive --indicator all
 
@@ -114,6 +121,10 @@ cargo run --release -- expectations status --json
 | `backfill` | `--from 2003` / `--to 2016` | `2003` / `2016` | バックフィル範囲（年） |
 | `backfill` | `--refresh` | false | L0 キャッシュを無視して取り直す |
 | `snapshot` | `--market us\|jp\|us,jp` | — | 対象市場（カンマ区切り可） |
+| `tick` | `--market us\|jp\|us,jp` | `us,jp` | 対象市場（カンマ区切り可） |
+| `tick` | `--derive` | false | 取得後に派生 JSONL も更新する |
+| `tick` | `--max-attempts N` | 設定値（3） | 1 日の最大試行回数 |
+| `tick` | `--report` / `--dry-run` | false | 台帳の表示 / 実行計画の表示（通信しない） |
 | `derive` | `--indicator 2-1,2-2` | — | 出力する指標。`all` も可 |
 | `status` | `--json` | false | JSON で出す |
 
@@ -133,7 +144,12 @@ cargo run --release -- expectations status --json
 - **分割調整をしていない**（生値）。AAPL の 2014 年 7:1 分割などで段差が出る
 - **2-3 は近似**（`STDEV` が無いため `(High−Low)/d2(N)`。主指標は N 非依存の `range_over_mean`）
 - **2-4 の 90 日窓は 2008 年で切れる**
-- 日次スナップショットは**手動**（自動化は未設定）
+- 日次スナップショットは `expectations tick` で自動化（systemd user timer、毎時・差分実行）。
+  今日の未完了ユニットだけを取得し、取り逃した日は `snapshot_day.status = 'missed'` として残す
+- **本番は duet3（aarch64）**。バイナリは dev 側で
+  `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41` で作り、
+  duet3 ではビルドしない（systemd drop-in で `ARTICLE_COLLECTOR_SKIP_BUILD=1`）。
+  dev の timer は停止 + mask 済み
 
 詳細は `data/expectations/README.md`。
 
@@ -141,8 +157,10 @@ cargo run --release -- expectations status --json
 
 ```
 data/expectations/
-├── expectations.db          SQLite（schema_version 3）
-├── raw/                     生レスポンス（不変キャッシュ。再取得しない）
+├── expectations.db          SQLite（schema_version 4）
+├── raw/                     生レスポンス（gzip。content-addressed で再取得しない）
+├── logs/tick-YYYYMMDD.log   毎時ティックのログ（30 日保持）
+├── last_tick.json           直近ティックの結果（監視用）
 ├── derived/
 │   ├── 2-1/{ticker}.jsonl   水準
 │   ├── 2-2/{ticker}.jsonl   改定

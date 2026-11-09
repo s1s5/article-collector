@@ -13,15 +13,28 @@
 //! パースは [`super::parse_live`] の責務。ここは body と HTTP 状態を返すだけ。
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use regex::Regex;
 
 /// ブラウザに近い UA。Zacks は既定 UA だと 403 になりやすい（実測）。
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
      AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// 日次レーンで**触ってはいけない**ホスト（プラン D7）。
+///
+/// ライブの Yahoo Finance は別ホストの担当。Wayback の `finance.yahoo.com` は
+/// `backfill` 専用で、ここの `Fetcher` からは到達できないようにする。
+pub const FORBIDDEN_HOSTS: [&str; 3] = [
+    "finance.yahoo.com",
+    "query1.finance.yahoo.com",
+    "query2.finance.yahoo.com",
+];
 
 /// 日次で取得するソース。`as_str` が `raw_snapshot.source` の値になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +129,13 @@ pub struct Fetched {
     pub url: String,
     pub body: String,
     pub http_status: u16,
-    /// L0 キャッシュのパス。
-    pub path: PathBuf,
 }
 
 /// 4 ソースへの HTTP クライアント。間隔と Zacks のリトライを持つ。
 pub struct Fetcher {
     client: reqwest::Client,
-    raw_dir: PathBuf,
+    /// 保存は呼び出し側（`snapshot_one`）が行う。ここでは使わない。
+    _raw_dir: PathBuf,
     interval: Duration,
     zacks_retry: u32,
     last_fetch: Option<Instant>,
@@ -144,7 +156,7 @@ impl Fetcher {
             .context("build live http client")?;
         Ok(Self {
             client,
-            raw_dir: raw_dir.into(),
+            _raw_dir: raw_dir.into(),
             interval,
             zacks_retry,
             last_fetch: None,
@@ -179,7 +191,7 @@ impl Fetcher {
 
         for attempt in 1..=attempts {
             self.throttle().await;
-            match self.request(source, ticker, &url).await {
+            match self.request(source, &url).await {
                 Ok(fetched) if fetched.http_status == 200 => return Ok(fetched),
                 Ok(fetched) => {
                     if attempt == attempts {
@@ -210,7 +222,10 @@ impl Fetcher {
         anyhow::bail!("{ticker} {}: リトライ回数が不正", source.as_str())
     }
 
-    async fn request(&self, source: Source, ticker: &str, url: &str) -> Result<Fetched> {
+    async fn request(&self, source: Source, url: &str) -> Result<Fetched> {
+        if is_forbidden_url(url) {
+            anyhow::bail!("日次レーンでは取得禁止のホスト: {url}");
+        }
         let mut request = self.client.get(url);
         if source.wants_json() {
             request = request.header(reqwest::header::ACCEPT, "application/json");
@@ -224,13 +239,11 @@ impl Fetcher {
             .text()
             .await
             .with_context(|| format!("read {url}"))?;
-        let path = save_body(&self.raw_dir, source, ticker, &body)?;
         Ok(Fetched {
             source,
             url: url.to_owned(),
             body,
             http_status,
-            path,
         })
     }
 
@@ -245,23 +258,120 @@ impl Fetcher {
     }
 }
 
-/// `{raw_dir}/{source}/{YYYY}/{MM}/{ticker}_{YYYYMMDD_HHMMSS}.{html|json}` に保存する。
-fn save_body(raw_dir: &Path, source: Source, ticker: &str, body: &str) -> Result<PathBuf> {
-    let now = chrono::Local::now();
+/// `url` のホストが [`FORBIDDEN_HOSTS`] なら `true`。
+pub fn is_forbidden_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| FORBIDDEN_HOSTS.contains(&host.as_str()))
+}
+
+/// 生 body を gzip で保存する。**同じ `content_hash` のファイルがあれば書かない。**
+///
+/// パスは `{raw_dir}/{source}/{YYYY}/{MM}/{ticker}_{as_of}_{hash}.{html|json}.gz`。
+/// ファイル名に指紋を含めるので、同じ日の同じ内容は 1 ファイルに固定される。
+pub fn save_body_gz(
+    raw_dir: &Path,
+    source: Source,
+    ticker: &str,
+    as_of: &str,
+    content_hash: &str,
+    body: &str,
+) -> Result<PathBuf> {
+    let (year, month) = as_of
+        .split_once('-')
+        .and_then(|(year, rest)| rest.split_once('-').map(|(month, _)| (year, month)))
+        .filter(|(year, month)| year.len() == 4 && month.len() == 2)
+        .map(|(year, month)| (year.to_owned(), month.to_owned()))
+        .unwrap_or_else(|| {
+            let now = chrono::Local::now();
+            (now.format("%Y").to_string(), now.format("%m").to_string())
+        });
     let ticker = ticker.trim().to_ascii_lowercase();
-    let dir = raw_dir
-        .join(source.as_str())
-        .join(now.format("%Y").to_string())
-        .join(now.format("%m").to_string());
+    let dir = raw_dir.join(source.as_str()).join(year).join(month);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!(
-        "{}_{}.{}",
-        ticker,
-        now.format("%Y%m%d_%H%M%S"),
-        source.extension()
+        "{ticker}_{as_of}_{content_hash}.{}.gz",
+        source.extension(),
     ));
-    fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    if path.exists() {
+        return Ok(path);
+    }
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(body.as_bytes())
+        .with_context(|| format!("gzip {}", path.display()))?;
+    let compressed = encoder
+        .finish()
+        .with_context(|| format!("finish gzip {}", path.display()))?;
+    let temp = dir.join(format!(
+        ".{ticker}_{as_of}_{content_hash}.{}.{}.tmp",
+        source.extension(),
+        std::process::id(),
+    ));
+    fs::write(&temp, compressed).with_context(|| format!("write {}", temp.display()))?;
+    fs::rename(&temp, &path).with_context(|| format!("rename {}", path.display()))?;
     Ok(path)
+}
+
+/// `now` から `retention_days` 日より前を削除対象にする。
+pub fn retention_cutoff(now: SystemTime, retention_days: u32) -> SystemTime {
+    now.checked_sub(Duration::from_secs(
+        u64::from(retention_days).saturating_mul(86_400),
+    ))
+    .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// ライブ raw の古いファイルを削除する。**`wayback/` は対象外。**
+///
+/// 戻り値は削除したファイル数。空になったディレクトリも片付ける。
+pub fn cleanup_live_raw(raw_dir: &Path, now: SystemTime, retention_days: u32) -> Result<usize> {
+    let cutoff = retention_cutoff(now, retention_days);
+    if !raw_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0_usize;
+    for entry in fs::read_dir(raw_dir).with_context(|| format!("read {}", raw_dir.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", raw_dir.display()))?;
+        if entry.file_name() == "wayback" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            remove_old_files(&path, cutoff, &mut removed)?;
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_old_files(dir: &Path, cutoff: SystemTime, removed: &mut usize) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("stat {}", path.display()))?;
+        if file_type.is_dir() {
+            remove_old_files(&path, cutoff, removed)?;
+            if fs::read_dir(&path)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if file_type.is_file() {
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .with_context(|| format!("mtime {}", path.display()))?;
+            if modified < cutoff {
+                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+                *removed += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `content_hash` 用の指紋。**生 body の sha256 ではない。**
@@ -433,15 +543,106 @@ mod tests {
         );
     }
 
+    /// 同じ body を 2 回保存してもファイルは 1 個。gzip は読み戻せる。
     #[test]
-    fn save_body_uses_source_year_month_and_timestamp() -> Result<()> {
-        let dir = std::env::temp_dir().join("article-collector-tests/live");
+    fn save_body_gz_is_content_addressed_and_readable() -> Result<()> {
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+
+        let dir = std::env::temp_dir().join("article-collector-tests/live-gz");
         let _ = fs::remove_dir_all(&dir);
-        let path = save_body(&dir, Source::NasdaqEarningsForecast, "AAPL", "{}")?;
-        assert!(path.starts_with(dir.join("nasdaq_ef")));
-        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("json"));
-        assert_eq!(fs::read_to_string(&path)?, "{}");
+        let body = r#"{"data":{"yearlyForecast":{"rows":[{"fiscalEnd":"Dec 2026"}]}}}"#;
+        let first = save_body_gz(
+            &dir,
+            Source::NasdaqEarningsForecast,
+            "AAPL",
+            "2026-11-09",
+            "abcdef0123456789",
+            body,
+        )?;
+        let second = save_body_gz(
+            &dir,
+            Source::NasdaqEarningsForecast,
+            "AAPL",
+            "2026-11-09",
+            "abcdef0123456789",
+            body,
+        )?;
+        assert_eq!(first, second, "同じ指紋は同じパス");
+        assert!(first.starts_with(dir.join("nasdaq_ef/2026/11")));
+        assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("gz"));
+        let files: Vec<_> = fs::read_dir(first.parent().expect("parent"))?.collect();
+        assert_eq!(files.len(), 1, "gzip ファイルは 1 個だけ");
+
+        let mut decoded = String::new();
+        GzDecoder::new(fs::File::open(&first)?).read_to_string(&mut decoded)?;
+        assert_eq!(decoded, body);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// 90 日より古いライブ raw だけを消す。wayback は触らない。
+    #[test]
+    fn cleanup_removes_old_live_files_but_keeps_wayback() -> Result<()> {
+        use std::fs::FileTimes;
+        use std::time::{Duration, SystemTime};
+
+        let dir = std::env::temp_dir().join("article-collector-tests/live-retention");
+        let _ = fs::remove_dir_all(&dir);
+        let live = dir.join("zacks/2026/07");
+        let wayback = dir.join("wayback/aapl");
+        fs::create_dir_all(&live)?;
+        fs::create_dir_all(&wayback)?;
+        let old_live = live.join("aapl_old.html.gz");
+        let old_wayback = wayback.join("20070103000000.html");
+        fs::write(&old_live, b"old")?;
+        fs::write(&old_wayback, b"old")?;
+
+        let old = SystemTime::now() - Duration::from_secs(91 * 86_400);
+        for path in [&old_live, &old_wayback] {
+            fs::File::open(path)?.set_times(FileTimes::new().set_modified(old))?;
+        }
+
+        let removed = cleanup_live_raw(&dir, SystemTime::now(), 90)?;
+        assert_eq!(removed, 1);
+        assert!(!old_live.exists());
+        assert!(old_wayback.exists(), "wayback は保持対象");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// 日次ソースの URL に Yahoo は 1 つも含まれない（プラン受け入れ基準 5）。
+    #[test]
+    fn daily_source_urls_never_target_yahoo() {
+        let tickers = ["aapl", "7203"];
+        for source in ALL_SOURCES.iter().chain(TYO_SOURCES.iter()) {
+            for ticker in tickers {
+                let mut urls = vec![source.url(ticker)];
+                if let Some(url) = source.url_tyo(ticker) {
+                    urls.push(url);
+                }
+                for url in urls {
+                    assert!(
+                        !url.to_ascii_lowercase().contains("yahoo"),
+                        "{} の URL に yahoo が混入: {url}",
+                        source.as_str()
+                    );
+                    assert!(!is_forbidden_url(&url), "禁止ホスト: {url}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forbidden_hosts_are_rejected() {
+        assert!(is_forbidden_url(
+            "https://query1.finance.yahoo.com/v8/finance/chart/AAPL"
+        ));
+        assert!(is_forbidden_url(
+            "https://finance.yahoo.com/quote/AAPL/analysis"
+        ));
+        assert!(!is_forbidden_url("https://stockanalysis.com/stocks/aapl/"));
     }
 }

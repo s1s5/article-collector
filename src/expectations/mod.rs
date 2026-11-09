@@ -12,6 +12,7 @@ pub mod live;
 pub mod model;
 pub mod parse_live;
 pub mod parse_qae;
+pub mod tick;
 pub mod wayback;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,7 @@ pub fn run_init(cfg: &ExpectationsCfg) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// 5 テーブルの行数を数える。**読み取り専用。**
+/// 各テーブルの行数を数える。**読み取り専用。**
 pub fn run_status(cfg: &ExpectationsCfg) -> Result<db::Counts> {
     let path = Path::new(&cfg.db_path);
     if !path.exists() {
@@ -479,7 +480,16 @@ pub fn run_snapshot(cfg: &ExpectationsCfg, market: &str) -> Result<()> {
                 for &source in market.sources() {
                     let target = market.target(ticker);
                     summary.total_source(source);
-                    match snapshot_one(&mut conn, &mut fetcher, target, source, &as_of).await {
+                    match snapshot_one(
+                        &mut conn,
+                        &mut fetcher,
+                        target,
+                        source,
+                        &as_of,
+                        Path::new(&cfg.raw_dir),
+                    )
+                    .await
+                    {
                         Ok(outcome) => {
                             if outcome.parse_status != "failed" {
                                 summary.ok_source(source);
@@ -528,7 +538,7 @@ pub fn run_snapshot(cfg: &ExpectationsCfg, market: &str) -> Result<()> {
 
 /// `--market` の 1 要素。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Market {
+pub(crate) enum Market {
     /// 米国。stockanalysis は `stocks/{ticker}`。4 ソース。
     Us,
     /// 東証。stockanalysis は `quote/tyo/{code}`。stockanalysis の 1 ソースだけ。
@@ -536,21 +546,21 @@ enum Market {
 }
 
 impl Market {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Us => "us",
             Self::Jp => "jp",
         }
     }
 
-    fn sources(self) -> &'static [live::Source] {
+    pub(crate) fn sources(self) -> &'static [live::Source] {
         match self {
             Self::Us => &live::ALL_SOURCES,
             Self::Jp => &live::TYO_SOURCES,
         }
     }
 
-    fn tickers(self, cfg: &ExpectationsCfg) -> Vec<String> {
+    pub(crate) fn tickers(self, cfg: &ExpectationsCfg) -> Vec<String> {
         match self {
             Self::Us => cfg.us_tickers.clone(),
             Self::Jp => cfg.jp_tickers.clone(),
@@ -566,7 +576,7 @@ impl Market {
 }
 
 /// `us,jp` のような指定を市場の一覧にする。**未知の市場はエラー**（黙って無視しない）。
-fn parse_snapshot_markets(spec: &str) -> Result<Vec<Market>> {
+pub(crate) fn parse_snapshot_markets(spec: &str) -> Result<Vec<Market>> {
     let mut markets: Vec<Market> = Vec::new();
     for requested in spec
         .split(',')
@@ -636,14 +646,14 @@ impl<'a> Target<'a> {
 }
 
 /// 1 ソース分の書き込み結果。
-struct SourceOutcome {
-    inserted: bool,
+pub(crate) struct SourceOutcome {
+    pub inserted: bool,
     /// 実際に増えた行数（upsert で更新だけなら 0）。
-    new_points: usize,
-    new_revisions: usize,
+    pub new_points: usize,
+    pub new_revisions: usize,
     /// パースできた行数（upsert の実行数）。
-    points: usize,
-    parse_status: &'static str,
+    pub points: usize,
+    pub parse_status: &'static str,
 }
 
 /// 1 銘柄 × 1 ソース。取得 → パース → 1 トランザクションで書き込み。
@@ -653,10 +663,36 @@ async fn snapshot_one(
     target: Target<'_>,
     source: live::Source,
     as_of: &str,
+    raw_dir: &Path,
+) -> Result<SourceOutcome> {
+    let fetched = target.fetch(fetcher, source).await?;
+    process_target(conn, target, source, fetched, as_of, raw_dir)
+}
+
+/// 取得済みの 1 ページをパースして DB と L0 に書く。
+///
+/// `tick` は `Fetcher` を直接持たず、この関数に `Fetched` を渡す。
+pub(crate) fn process_fetched(
+    conn: &mut rusqlite::Connection,
+    market: Market,
+    ticker: &str,
+    source: live::Source,
+    fetched: live::Fetched,
+    as_of: &str,
+    raw_dir: &Path,
+) -> Result<SourceOutcome> {
+    process_target(conn, market.target(ticker), source, fetched, as_of, raw_dir)
+}
+
+fn process_target(
+    conn: &mut rusqlite::Connection,
+    target: Target<'_>,
+    source: live::Source,
+    fetched: live::Fetched,
+    as_of: &str,
+    raw_dir: &Path,
 ) -> Result<SourceOutcome> {
     let ticker = target.ticker();
-    let fetched = target.fetch(fetcher, source).await?;
-
     let (mut points, mut revisions, parse_status, fingerprint) = if fetched.http_status == 200 {
         match target.parse(source, &fetched.body, as_of) {
             Ok(parsed) => {
@@ -693,6 +729,18 @@ async fn snapshot_one(
         )
     };
 
+    // 同じ指紋の raw が既にあれば生ファイルを書き直さない（プラン D3 の第 3 層）。
+    // 新規のときだけ gzip を 1 個作る。
+    let content_hash = sha256_hex(format!("{as_of}\n{fingerprint}").as_bytes());
+    let body_path = match db::find_raw_body_path(conn, source.as_str(), ticker, &content_hash)? {
+        Some(path) => path,
+        None => Some(
+            live::save_body_gz(raw_dir, source, ticker, as_of, &content_hash, &fetched.body)?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    };
+
     let raw = RawSnapshot {
         id: None,
         source: source.as_str().to_owned(),
@@ -703,10 +751,10 @@ async fn snapshot_one(
         http_status: i64::from(fetched.http_status),
         // 意味的指紋に取得日を前置する。同じ日の再実行は同じハッシュ、
         // 翌日は内容が同じでも別の観測として残る。
-        content_hash: sha256_hex(format!("{as_of}\n{fingerprint}").as_bytes()),
+        content_hash,
         wayback_digest: None,
         wayback_timestamp: None,
-        body_path: Some(fetched.path.to_string_lossy().into_owned()),
+        body_path,
         parser_version: Some(target.parser_version(source).to_owned()),
         parse_status: parse_status.to_owned(),
     };
@@ -1103,6 +1151,54 @@ mod tests {
     fn snapshot_rejects_unknown_market() {
         let cfg = temp_cfg("snapshot-unknown.sqlite");
         assert!(run_snapshot(&cfg, "uk").is_err());
+    }
+
+    /// 同じ指紋のライブ raw は 2 回処理してもファイルが増えない（Slice 2）。
+    #[test]
+    fn live_raw_is_content_addressed() -> Result<()> {
+        let dir = std::env::temp_dir().join("article-collector-tests/live-content-addressed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = ExpectationsCfg {
+            db_path: dir.join("expectations.db").to_string_lossy().into_owned(),
+            raw_dir: dir.join("raw").to_string_lossy().into_owned(),
+            ..ExpectationsCfg::default()
+        };
+        let mut conn = db::open(Path::new(&cfg.db_path))?;
+        db::init_schema(&conn)?;
+        let fetched = live::Fetched {
+            source: live::Source::NasdaqEarningsForecast,
+            url: "https://api.nasdaq.com/api/analyst/AAPL/earnings-forecast".to_owned(),
+            body: include_str!("fixtures/live_nasdaq_ef_aapl.json").to_owned(),
+            http_status: 200,
+        };
+        let first = process_fetched(
+            &mut conn,
+            Market::Us,
+            "aapl",
+            live::Source::NasdaqEarningsForecast,
+            fetched.clone(),
+            "2026-11-09",
+            Path::new(&cfg.raw_dir),
+        )?;
+        assert!(first.inserted);
+        let second = process_fetched(
+            &mut conn,
+            Market::Us,
+            "aapl",
+            live::Source::NasdaqEarningsForecast,
+            fetched,
+            "2026-11-09",
+            Path::new(&cfg.raw_dir),
+        )?;
+        assert!(!second.inserted);
+        assert_eq!(db::counts(&conn)?.raw_snapshot, 1);
+
+        let files: Vec<_> =
+            std::fs::read_dir(dir.join("raw/nasdaq_ef/2026/11"))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(files.len(), 1, "gzip は 1 個だけ");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// 日本市場は P2 の対象外。ネットワークに出る前に弾く。

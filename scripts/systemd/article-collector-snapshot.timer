@@ -1,0 +1,13 @@
+[Unit]
+Description=Hourly article collector snapshot tick
+
+[Timer]
+# 毎時 1 回。tick 側が「今日は実行済み」なら即終了する。
+OnCalendar=hourly
+# PC が止まっていた間に 1 回分を取り逃しても、起動直後に 1 回だけ実行する。
+Persistent=true
+RandomizedDelaySec=300
+Unit=article-collector-snapshot.service
+
+[Install]
+WantedBy=timers.target

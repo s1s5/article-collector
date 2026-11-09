@@ -48,6 +48,10 @@ fetch_interval_ms = 1500
 http_timeout_sec  = 25
 # 403 対策。失敗したら nasdaq_ef にフォールバック
 zacks_retry       = 2
+# tick の実行制御。not_before が空ならその日の最初のティックで実行する。
+# tick_not_before = "15:30"
+tick_max_attempts = 3
+raw_retention_days = 90
 # 04-free-path.md §2.2 と同じ 30 銘柄
 us_tickers = ["aapl","axp","ba","bac","cat","csco","cvx","dis","ge","gs",
               "hd","ibm","intc","jnj","jpm","ko","mcd","mmm","mrk","msft",

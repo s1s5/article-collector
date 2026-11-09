@@ -1,0 +1,14 @@
+[Unit]
+Description=Article collector daily analyst-consensus snapshot tick
+Documentation=file:///home/shogo/projects/s1s5/article-collector/data/expectations/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/shogo/projects/s1s5/article-collector
+ExecStart=/home/shogo/projects/s1s5/article-collector/scripts/daily_snapshot.sh
+# 外部サイトへの連続アクセスなので低優先度で動かす。
+Nice=10
+# 1 ティックの上限。通常は 5〜8 分、リトライ込みでも 20 分に収める。
+TimeoutStartSec=1800

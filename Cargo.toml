@@ -20,3 +20,5 @@ unicode-normalization = "0.1.26"
 rig-agent = "0.45"
 rusqlite = { version = "0.40", features = ["bundled"] }
 scraper = "0.22"
+flate2 = "1"
+libc = "0.2"

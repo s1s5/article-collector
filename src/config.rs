@@ -101,6 +101,13 @@ pub struct ExpectationsCfg {
     pub http_timeout_sec: u64,
     /// Zacks の 403 対策。失敗したら nasdaq_ef にフォールバックする。
     pub zacks_retry: u32,
+    /// `tick` を実行してよい最早時刻（`HH:MM`、Asia/Tokyo のローカル時刻）。
+    /// `None` ならその日の最初のティックで実行する。
+    pub tick_not_before: Option<String>,
+    /// 1 ユニットを 1 日に試行する最大回数。
+    pub tick_max_attempts: u32,
+    /// ライブ raw（wayback を除く）を保持する日数。
+    pub raw_retention_days: u32,
     /// バックフィル対象の米国銘柄。`04-free-path.md` §2.2 の 30 銘柄と同じ。
     pub us_tickers: Vec<String>,
     pub jp_tickers: Vec<String>,
@@ -199,6 +206,9 @@ impl Default for ExpectationsCfg {
             fetch_interval_ms: 1500,
             http_timeout_sec: 25,
             zacks_retry: 2,
+            tick_not_before: None,
+            tick_max_attempts: 3,
+            raw_retention_days: 90,
             // プラン §6 の 30 銘柄。重複していた `mmm` を除き、
             // 04-free-path §2.2 にある `qcom` を入れて 30 個にそろえた。
             us_tickers: [
@@ -320,6 +330,9 @@ mod tests {
         assert_eq!(c.fetch_interval_ms, 1500);
         assert_eq!(c.http_timeout_sec, 25);
         assert_eq!(c.zacks_retry, 2);
+        assert_eq!(c.tick_not_before, None);
+        assert_eq!(c.tick_max_attempts, 3);
+        assert_eq!(c.raw_retention_days, 90);
         assert_eq!(c.jp_tickers.len(), 6);
         assert_eq!(c.us_tickers.len(), 30);
         let unique: std::collections::BTreeSet<&String> = c.us_tickers.iter().collect();

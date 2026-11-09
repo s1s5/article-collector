@@ -106,6 +106,27 @@ pub enum ExpectationsCmd {
         #[arg(long, default_value = "us")]
         market: String,
     },
+    /// 差分実行つきの日次ティック（1 時間ごとに呼ぶ本体）
+    Tick {
+        /// カンマ区切りの市場（us / jp / us,jp）
+        #[arg(long, default_value = "us,jp")]
+        market: String,
+        /// 取得後に派生 JSONL も更新する
+        #[arg(long)]
+        derive: bool,
+        /// 1 日の最大試行回数。省略時は設定値
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        /// 実行計画だけ表示する（通信・DB 書き込みをしない）
+        #[arg(long)]
+        dry_run: bool,
+        /// 台帳の状態を表示する（読み取りのみ）
+        #[arg(long)]
+        report: bool,
+        /// 結果を JSON で出す
+        #[arg(long)]
+        json: bool,
+    },
     /// L1 → L2（2-1〜2-4 の JSONL）
     Derive {
         #[arg(long)]
@@ -222,6 +243,43 @@ mod tests {
                 assert!(!refresh);
             }
             _ => panic!("expected expectations backfill"),
+        }
+    }
+
+    #[test]
+    fn parses_expectations_tick() {
+        let cli = Cli::try_parse_from([
+            "article-collector",
+            "expectations",
+            "tick",
+            "--market",
+            "us",
+            "--derive",
+            "--max-attempts",
+            "2",
+            "--json",
+        ])
+        .expect("parses");
+        match cli.cmd {
+            Cmd::Expectations {
+                cmd:
+                    ExpectationsCmd::Tick {
+                        market,
+                        derive,
+                        max_attempts,
+                        dry_run,
+                        report,
+                        json,
+                    },
+            } => {
+                assert_eq!(market, "us");
+                assert!(derive);
+                assert_eq!(max_attempts, Some(2));
+                assert!(!dry_run);
+                assert!(!report);
+                assert!(json);
+            }
+            _ => panic!("expected expectations tick"),
         }
     }
 }
