@@ -181,7 +181,7 @@ cargo test
 
 231 件。`src/expectations/fixtures/` に実ページ・実 JSON を置いており、ネットワークなしでパーサを検証できる。
 
-`cargo clippy --all-targets -- -D warnings` は**既存モジュールに 17 件の警告が残っている**ため通らない（`expectations` の追加分は 0 件）。
+`cargo clippy --all-targets -- -D warnings` は**既存モジュールに 19 件の警告が残っている**ため通らない（`expectations` の追加分は 0 件）。
 
 ---
 
