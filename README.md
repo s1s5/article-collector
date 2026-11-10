@@ -1,13 +1,15 @@
 # article-collector
 
-「ニュース → 市場心理 → 株価」の上流データを蓄積するコレクタ。**2 系統の収集レーン**を持つ。
+「ニュース → 市場心理 → 株価」の上流データを蓄積するコレクタ。**3 系統の収集レーン**を持つ。
 
 | レーン | 何を集めるか | 出力 |
 |---|---|---|
 | **ニュース収集**（既存） | 月次の日本語・英語ニュースを LLM で構造化 | `data/YYYY/MM/{ja,en}/` |
 | **アナリスト・コンセンサス収集** | 2-1 水準 / 2-2 改定 / 2-3 分散 / 2-4 上下修正比率 | `data/expectations/` |
+| **RSS/Atom 収集** | 国内市場・海外市場・経済系フィードの見出し＋本文 | `data/feeds/` |
 
-2 系統は独立している。`expectations` は既存の `discover` / `collect` / `verify` に一切触らない。
+3 系統は独立している。`expectations` は既存の `discover` / `collect` / `verify` に一切触らない。
+`feeds` は `config.toml` も読まず、`feeds.toml` だけで動く。
 
 ---
 
@@ -172,7 +174,71 @@ data/expectations/
 
 ---
 
-## 5. 設定（`config.toml`）
+## 5. RSS/Atom 収集レーン
+
+国内市場・海外市場・経済系の RSS/Atom から**見出し＋URL**を貯め、本文は
+ゆっくり後追いで取る。LLM による構造化・要約はしない。既存 2 レーンとは独立している。
+
+```bash
+# フィード一覧（通信しない）
+cargo run --release -- feeds list
+cargo run --release -- feeds list --json
+
+# 各フィードを 1 回 GET し、200 / パース / 件数 / 最新日時を確認する
+cargo run --release -- feeds check
+
+# 見出し＋URL を items.jsonl に追記する（--dry-run は取得のみで書き込まない）
+cargo run --release -- feeds fetch
+cargo run --release -- feeds fetch --feed "ITmedia NEWS"
+
+# 本文待ちキューから取得する（1 本ごとに 4 秒 ±30% 待つ）
+cargo run --release -- feeds body
+cargo run --release -- feeds body --limit 10 --dry-run
+
+# 状態（読み取りのみ）
+cargo run --release -- feeds status --json
+```
+
+フィードの追加・停止は `feeds.toml` の編集だけで済む。`enabled = false` で一時停止、
+`body = false` で見出しのみ。`config.toml` は読まない。
+`--feed NAME` は一時停止中のフィードでも明示指定すれば実行する（動作確認用）。
+
+### 出力
+
+```
+data/feeds/
+├── state.json             既読キー（90 日で剪定）・本文待ち・直近の実行
+└── YYYY-MM-DD/
+    ├── items.jsonl        1 行 1 記事（追記）
+    └── bodies/<key16>.txt 抽出済み本文
+```
+
+`items.jsonl` の 1 行は `key` / `feed` / `lang` / `tags` / `title` / `url` /
+`published` / `summary` / `fetched_at` / `body_path` / `body_status` を持つ。
+`key` は正規化した URL（`#fragment` と `utm_*` を落とし、末尾 `/` を除く）の SHA-256。
+
+### 待機と取得
+
+- フィード間 5 秒、本文間 4 秒（いずれも ±30% のジッター）。1 回の実行で本文は最大 40 本
+- 本文は Crawl4AI を使わず `reqwest` で直接 GET し、`scraper` で
+  `<script>/<style>/<nav>/<header>/<footer>` を除いた `<article>`
+  （無ければ `<main>` / `<body>`）からテキストを抜く
+- 文字コードは `Content-Type` の charset に従う（無ければ UTF-8）。
+  置換文字が 1% を超えたら化けているとみなし `body_status = "failed:charset"` を残す
+- 失敗した記事は `body_status = "failed:<code>"` を残してキューの末尾へ回し、次回再試行する
+
+### 自動実行
+
+`scripts/systemd/article-collector-feeds.{service,timer}` を user unit として置く。
+毎時 `scripts/feeds_tick.sh` が `feeds fetch` → `feeds body --limit 40` を実行する。
+`daily_snapshot.sh` と同じく flock で重なりを防ぎ、duet3 では
+`ARTICLE_COLLECTOR_SKIP_BUILD=1` でビルドをスキップする。ログは journal に出る。
+
+追加クレートは `feed-rs` 1 本のみ（純 Rust・C 依存なし）。zigbuild の構成は変えていない。
+
+---
+
+## 6. 設定（`config.toml`）
 
 | セクション | 主なキー | 用途 |
 |---|---|---|
@@ -189,21 +255,26 @@ data/expectations/
 
 **注意**: `[expectations] cdx_interval_ms` は既定 6000。Wayback の CDX は 1.5 秒間隔で叩くと HTTP 000 が約 2 分続く（実測）。下げないこと。
 
+RSS レーンの設定は `config.toml` ではなく `feeds.toml` にある
+（`data_dir` / 待機時間 / 上限 / `[[feed]]` の一覧）。`config.toml` を変える必要はない。
+
 ---
 
-## 6. テスト
+## 7. テスト
 
 ```bash
 cargo test
 ```
 
-231 件。`src/expectations/fixtures/` に実ページ・実 JSON を置いており、ネットワークなしでパーサを検証できる。
+280 件。`src/expectations/fixtures/` に実ページ・実 JSON を置いており、ネットワークなしでパーサを検証できる。
+`feeds` のテストは RSS/Atom のパース・URL 正規化・本文抽出・charset（Shift_JIS）・状態の剪定を
+ネットワークなしで検証する。
 
 `cargo clippy --all-targets -- -D warnings` は**既存モジュールに 19 件の警告が残っている**ため通らない（`expectations` の追加分は 0 件）。
 
 ---
 
-## 7. 調査ドキュメント
+## 8. 調査ドキュメント
 
 `data/` 配下にデータ取得方法の調査レポートがある（`data/` は `.gitignore` 対象）。
 

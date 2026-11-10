@@ -1,0 +1,13 @@
+[Unit]
+Description=Hourly article collector RSS/Atom feeds tick
+
+[Timer]
+# 毎時 1 回。既読キーで重複を弾くので、何度走っても新規だけが増える。
+OnCalendar=hourly
+# PC が止まっていた間に 1 回分を取り逃しても、起動直後に 1 回だけ実行する。
+Persistent=true
+RandomizedDelaySec=300
+Unit=article-collector-feeds.service
+
+[Install]
+WantedBy=timers.target

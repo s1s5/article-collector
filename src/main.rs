@@ -5,6 +5,7 @@ mod config;
 mod dedup;
 mod discover;
 mod expectations;
+mod feeds;
 mod fetch;
 mod ledger;
 mod map;
@@ -535,6 +536,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             .map(exit_code),
         Cmd::Status { json } => run_status(&cfg, json).map(exit_code),
         Cmd::Expectations { cmd } => run_expectations(&cfg, cmd),
+        Cmd::Feeds { cmd } => {
+            let feeds_cfg = feeds::config::load_default()?;
+            tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())?
+                .block_on(feeds::run(&feeds_cfg, cmd))
+                .map(exit_code)
+        }
     }
 }
 

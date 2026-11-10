@@ -1,0 +1,188 @@
+# RSS/Atom 収集レーンのフィード一覧。
+#
+# `config.toml` とは独立したファイル。ここを編集しても既存の
+# discover / collect / verify / expectations には影響しない。
+#
+# - `enabled = false` で一時停止
+# - `body = false` で見出しと URL だけ取る（本文は取得しない）
+# - `max_items` は 1 回の取得で採用する先頭からの件数（0 で無制限）
+# - 一覧の追加・削除はコード変更なしでできる
+#
+# 実測: 2026-11-10 08:38–08:55 JST にこのホストから直接 GET して確認。
+# 更新停止・403・空フィードは除外済み（調査ログは thoughts/ 側）。
+
+[feeds]
+data_dir             = "data/feeds"
+user_agent           = "article-collector/0.1 (+https://github.com/s1s5/article-collector)"
+timeout_sec          = 20
+max_html_bytes       = 512000   # 本文 HTML の上限（デコード後のバイト数）
+max_text_chars       = 20000    # 抽出後テキストの上限（文字数）
+feed_interval_ms     = 5000     # フィード間の待機
+body_interval_ms     = 4000     # 本文間の待機
+jitter_percent       = 30       # 待機の ±%
+body_limit           = 40       # 1 回の body で取る本数
+state_retention_days = 90       # 既読キーの保持日数
+
+# ---------------------------------------------------------------
+# 国内市場・国内経済
+# ---------------------------------------------------------------
+
+[[feed]]
+name      = "日経 速報"
+url       = "https://assets.wor.jp/rss/rdf/nikkei/news.rdf"
+lang      = "ja"
+tags      = ["market", "jp"]
+enabled   = true
+body      = true
+max_items = 30
+# 200 / RDF(RSS1.0) / 30件 / 最新 2026-11-10 06:14 JST / UA不要
+# nikkei.com/rss/* は 404。配信は assets.wor.jp のみ。
+
+[[feed]]
+name      = "日経 マーケット"
+url       = "https://assets.wor.jp/rss/rdf/nikkei/markets.rdf"
+lang      = "ja"
+tags      = ["market", "jp"]
+enabled   = true
+body      = true
+max_items = 30
+# 200 / RDF / 30件 / 最新 2026-11-10 07:11 JST / 「速報」との重複は 5/30
+
+[[feed]]
+name      = "東洋経済オンライン"
+url       = "https://toyokeizai.net/list/feed/rss"
+lang      = "ja"
+tags      = ["econ", "jp"]
+enabled   = true
+body      = true
+max_items = 20
+# 200 / RSS2.0 / 20件 / 最新 2026-11-10 08:00 JST
+
+[[feed]]
+name      = "ダイヤモンド・オンライン 新着"
+url       = "https://diamond.jp/list/feed/rss/dol"
+lang      = "ja"
+tags      = ["econ", "jp"]
+enabled   = true
+body      = true
+max_items = 25
+# 200 / RSS2.0 / 25件 / 最新 2026-11-10 08:00 JST
+# 末尾なしの /list/feed/rss は HTML にリダイレクト。必ず /dol。
+
+[[feed]]
+name      = "NHK 経済"
+url       = "https://news.web.nhk/n-data/conf/na/rss/cat5.xml"
+lang      = "ja"
+tags      = ["econ", "jp"]
+enabled   = true
+body      = true
+max_items = 60
+# 200 / RSS2.0 / 125件 / 最新 2026-11-10 08:13 JST
+# 旧 cat3 は「科学・文化」。経済は cat5。
+
+# ---------------------------------------------------------------
+# マクロ・政策（国内）
+# ---------------------------------------------------------------
+
+[[feed]]
+name      = "日本銀行 新着"
+url       = "https://www.boj.or.jp/rss/whatsnew.xml"
+lang      = "ja"
+tags      = ["macro", "jp", "central-bank"]
+enabled   = true
+body      = true
+max_items = 40
+# 200 / RSS2.0 / 72件 / 最新 2026-11-09 15:00 JST
+
+[[feed]]
+name      = "内閣府 報道発表"
+url       = "https://www.cao.go.jp/rss/news.rdf"
+lang      = "ja"
+tags      = ["macro", "jp"]
+enabled   = true
+body      = true
+max_items = 10
+# 200 / RDF / 10件 / 最新 2026-11-09 13:34 JST
+
+# ---------------------------------------------------------------
+# 海外市場・海外経済
+# ---------------------------------------------------------------
+
+[[feed]]
+name      = "Bloomberg Markets"
+url       = "https://feeds.bloomberg.com/markets/news.rss"
+lang      = "en"
+tags      = ["market", "global"]
+enabled   = true
+body      = true
+max_items = 20
+# 200 / RSS2.0 / 20件 / 最新 2026-11-09 23:01 UTC
+
+[[feed]]
+name      = "CNBC Economy"
+url       = "https://www.cnbc.com/id/20910258/device/rss/rss.html"
+lang      = "en"
+tags      = ["econ", "global"]
+enabled   = true
+body      = true
+max_items = 30
+# 200 / RSS2.0 / 30件 / 最新 2026-11-09 23:30 UTC
+# **UA 必須**（無いと 403）。feeds.toml の user_agent を送っている。
+
+[[feed]]
+name      = "MarketWatch Top Stories"
+url       = "https://feeds.content.dowjones.io/public/rss/mw_topstories"
+lang      = "en"
+tags      = ["market", "global"]
+enabled   = true
+body      = true
+max_items = 10
+# 200 / RSS2.0 / 10件 / 最新 2026-11-09 22:49 UTC
+
+[[feed]]
+name      = "FT World"
+url       = "https://www.ft.com/rss/world"
+lang      = "en"
+tags      = ["market", "global"]
+enabled   = true
+body      = false
+max_items = 25
+# 200 / RSS2.0 / 25件 / 最新 2026-11-09 23:14 UTC
+# 本文は有料壁のため見出しのみ。`/world?format=rss` へリダイレクトする。
+
+[[feed]]
+name      = "The Economist Finance & Economics"
+url       = "https://www.economist.com/finance-and-economics/rss.xml"
+lang      = "en"
+tags      = ["econ", "global"]
+enabled   = true
+body      = false
+max_items = 60
+# 200 / RSS2.0 / 300件 / 最新 2026-11-09 21:00 UTC
+# 300件・150KB と大きいので max_items で 60 に切る。本文は有料壁のため見出しのみ。
+
+# ---------------------------------------------------------------
+# 中央銀行（海外）
+# ---------------------------------------------------------------
+
+[[feed]]
+name      = "FRB Press Releases"
+url       = "https://www.federalreserve.gov/feeds/press_all.xml"
+lang      = "en"
+tags      = ["macro", "central-bank"]
+enabled   = true
+body      = true
+max_items = 20
+# 200 / RSS2.0 / 20件 / 最新 2026-11-09 21:00 GMT
+# pubDate が CDATA 内。feed-rs は CDATA を剥がす（実測で日付取得OK）。
+
+[[feed]]
+name      = "ECB Press"
+url       = "https://www.ecb.europa.eu/rss/press.html"
+lang      = "en"
+tags      = ["macro", "central-bank"]
+enabled   = true
+body      = true
+max_items = 15
+# 200 / RSS2.0 / 15件 / 最新 2026-11-07 15:00 CET
+# 発表頻度が低い。速報性は期待しない。

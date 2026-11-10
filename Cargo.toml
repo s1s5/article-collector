@@ -22,3 +22,4 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 scraper = "0.22"
 flate2 = "1"
 libc = "0.2"
+feed-rs = "3"
