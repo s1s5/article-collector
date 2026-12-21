@@ -111,6 +111,23 @@ pub struct ExpectationsCfg {
     /// バックフィル対象の米国銘柄。`04-free-path.md` §2.2 の 30 銘柄と同じ。
     pub us_tickers: Vec<String>,
     pub jp_tickers: Vec<String>,
+    /// headed ブラウザ（Xvfb + Chromium + CDP）で取得するソース名。
+    /// ここに無いソースは従来の reqwest 経路。`[]` で全部 reqwest に戻る。
+    pub browser_sources: Vec<String>,
+    /// Xvfb のディスプレイ番号（`:98` など）。
+    pub browser_display: String,
+    /// Chromium の実行ファイル。duet3 の既定は `/usr/bin/chromium`。
+    pub browser_chromium: String,
+    /// ページ条件が揃うまでの最大待ち秒数。
+    pub browser_nav_timeout_sec: u64,
+    /// 条件成立後の追加待機（一様乱数の下限・上限、ms）。
+    pub browser_settle_ms_min: u64,
+    pub browser_settle_ms_max: u64,
+    /// 1 ティックでブラウザ経路に回すユニット数の上限。0 は無制限。
+    pub browser_batch_units: usize,
+    /// live 取得の待機（一様乱数の下限・上限、ms）。
+    pub live_interval_min_ms: u64,
+    pub live_interval_max_ms: u64,
 }
 
 impl Default for LlmCfg {
@@ -221,6 +238,19 @@ impl Default for ExpectationsCfg {
             jp_tickers: ["7203", "6758", "9984", "8306", "4502", "6902"]
                 .map(str::to_owned)
                 .to_vec(),
+            // 2026-12-06 以降 Zacks は Incapsula の JS チャレンジ、Nasdaq API は
+            // 本文が返らない。headed Chromium（Xvfb）でのみ取得できる。
+            browser_sources: ["zacks", "nasdaq_ef", "nasdaq_em"]
+                .map(str::to_owned)
+                .to_vec(),
+            browser_display: ":98".to_owned(),
+            browser_chromium: "/usr/bin/chromium".to_owned(),
+            browser_nav_timeout_sec: 45,
+            browser_settle_ms_min: 300,
+            browser_settle_ms_max: 2500,
+            browser_batch_units: 6,
+            live_interval_min_ms: 3000,
+            live_interval_max_ms: 15000,
         }
     }
 }
@@ -256,7 +286,34 @@ pub fn load(path: Option<&Path>) -> Result<Config, String> {
         None => Config::default(),
     };
     apply_env(&mut config)?;
+    validate(&config)?;
     Ok(config)
+}
+
+/// 値の整合性を検証する。未知のソース名や逆転した区間は読み込み時に弾く。
+fn validate(config: &Config) -> Result<(), String> {
+    let e = &config.expectations;
+    for name in &e.browser_sources {
+        if !crate::expectations::live::ALL_SOURCES
+            .iter()
+            .any(|source| source.as_str() == name.trim())
+        {
+            return Err(format!("config: 未知の browser_sources エントリ: {name}"));
+        }
+    }
+    if e.live_interval_min_ms > e.live_interval_max_ms {
+        return Err(format!(
+            "config: live_interval_min_ms ({}) > live_interval_max_ms ({})",
+            e.live_interval_min_ms, e.live_interval_max_ms
+        ));
+    }
+    if e.browser_settle_ms_min > e.browser_settle_ms_max {
+        return Err(format!(
+            "config: browser_settle_ms_min ({}) > browser_settle_ms_max ({})",
+            e.browser_settle_ms_min, e.browser_settle_ms_max
+        ));
+    }
+    Ok(())
 }
 
 /// リポジトリ直下の `config.toml` があれば読み、無ければ既定。
@@ -267,6 +324,7 @@ pub fn load_default() -> Result<Config, String> {
     } else {
         let mut config = Config::default();
         apply_env(&mut config)?;
+        validate(&config)?;
         Ok(config)
     }
 }
@@ -337,6 +395,44 @@ mod tests {
         assert_eq!(c.us_tickers.len(), 30);
         let unique: std::collections::BTreeSet<&String> = c.us_tickers.iter().collect();
         assert_eq!(unique.len(), 30, "us_tickers must not contain duplicates");
+    }
+
+    #[test]
+    fn rejects_unknown_browser_source_and_inverted_interval() -> Result<(), String> {
+        let bad_source = "[expectations]\nbrowser_sources = [\"zacks\", \"nope\"]\n";
+        let parsed: Config = toml::from_str(bad_source).map_err(|e| e.to_string())?;
+        assert!(
+            validate(&parsed).is_err(),
+            "未知の browser_sources はエラー"
+        );
+
+        let inverted = "[expectations]\nlive_interval_min_ms = 5000\nlive_interval_max_ms = 1000\n";
+        let parsed: Config = toml::from_str(inverted).map_err(|e| e.to_string())?;
+        assert!(validate(&parsed).is_err(), "min > max はエラー");
+
+        let inverted_settle =
+            "[expectations]\nbrowser_settle_ms_min = 100\nbrowser_settle_ms_max = 50\n";
+        let parsed: Config = toml::from_str(inverted_settle).map_err(|e| e.to_string())?;
+        assert!(validate(&parsed).is_err(), "settle min > max はエラー");
+
+        let ok = "[expectations]\nbrowser_sources = [\"zacks\", \"nasdaq_ef\"]\n";
+        let parsed: Config = toml::from_str(ok).map_err(|e| e.to_string())?;
+        validate(&parsed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn browser_defaults_match_plan() {
+        let c = Config::default().expectations;
+        assert_eq!(c.browser_sources, vec!["zacks", "nasdaq_ef", "nasdaq_em"]);
+        assert_eq!(c.browser_display, ":98");
+        assert_eq!(c.browser_chromium, "/usr/bin/chromium");
+        assert_eq!(c.browser_nav_timeout_sec, 45);
+        assert_eq!(c.browser_settle_ms_min, 300);
+        assert_eq!(c.browser_settle_ms_max, 2500);
+        assert_eq!(c.browser_batch_units, 6);
+        assert_eq!(c.live_interval_min_ms, 3000);
+        assert_eq!(c.live_interval_max_ms, 15000);
     }
 
     #[test]

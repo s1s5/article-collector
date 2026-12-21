@@ -148,10 +148,29 @@ cargo run --release -- expectations status --json
 - **2-4 の 90 日窓は 2008 年で切れる**
 - 日次スナップショットは `expectations tick` で自動化（systemd user timer、毎時・差分実行）。
   今日の未完了ユニットだけを取得し、取り逃した日は `snapshot_day.status = 'missed'` として残す
+- **ブラウザ取得（2026-12-21〜）**: Zacks は Incapsula の JS チャレンジ、Nasdaq API は
+  本文が返らないため、`config.toml` の `browser_sources` に挙げた source だけは
+  **headed Chromium（Xvfb + CDP）** で取得する。headless・curl・reqwest は失敗する。
+  - ブラウザセッションは **tick ごとに遅延起動し、tick 終了時に必ず停止**（常駐させない）
+  - 取得前に `Network.setBlockedURLs` で画像・メディア・フォント・既知広告ドメインを遮断（メモリ削減）
+  - コンテンツ条件が揃うまでポーリング（最大 `browser_nav_timeout_sec`）→ `browser_settle_ms_min..max` の一様乱数待機 → 抽出
+  - Zacks は `document.documentElement.outerHTML`、Nasdaq は `document.body.innerText` を既存パーサに流す
+  - **ロールバック**: `browser_sources = []` で即従来の HTTP 経路に戻る（再ビルド不要）
+- **アクセス間隔のランダム化**:
+  - systemd timer は `RandomizedDelaySec=1200`（0〜20 分）＋ `AccuracySec=1s`（時報起動を避ける）
+  - live 取得の待機は `live_interval_min_ms..live_interval_max_ms`（既定 3000〜15000ms）の一様乱数
+  - 未完了ユニットの処理順は毎ティック Fisher–Yates でシャッフル
+  - ブラウザ経路は 1 ティックあたり `browser_batch_units`（既定 6 件）だけ処理し、残りは次のティックへ
+- **メモリ上限（D9）**: `article-collector-snapshot.service` に
+  `MemoryHigh=600M` / `MemoryMax=900M` / `MemorySwapMax=1G` / `OOMPolicy=continue` / `TasksMax=256`。
+  duet3 は available 1.0〜1.4GB で他サービスと同居するため、cgroup の上限でこのユニット内に影響を閉じ込める
 - **本番は duet3（aarch64）**。バイナリは dev 側で
   `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41` で作り、
   duet3 ではビルドしない（systemd drop-in で `ARTICLE_COLLECTOR_SKIP_BUILD=1`）。
-  dev の timer は停止 + mask 済み
+  dev の timer は停止 + mask 済み。duet3 の `browser_chromium` 既定は `/usr/bin/chromium`
+- **実機テスト**: `#[ignore]` 付きの `browser` テストは dev の Xvfb + Chrome で実行する
+  （`ARTICLE_COLLECTOR_BROWSER_CHROMIUM=/usr/bin/google-chrome cargo test browser -- --ignored --nocapture`）。
+  既定値は duet3 に合わせ `/usr/bin/chromium` のままにしている
 
 詳細は `data/expectations/README.md`。
 
@@ -250,10 +269,27 @@ data/feeds/
 | `[search]` | `base_url` / `pageno` | 検索エンジン |
 | `[discover]` | `mode` / `max_turns` / `with_portal` | 候補 URL の探索方針 |
 | `[expectations]` | `db_path` / `cdx_interval_ms` / `us_tickers` / `jp_tickers` | コンセンサス収集 |
+| `[expectations]` | `browser_sources` / `browser_display` / `browser_chromium` / `browser_nav_timeout_sec` | ブラウザ取得（headed Chromium） |
+| `[expectations]` | `browser_settle_ms_min` / `browser_settle_ms_max` / `browser_batch_units` | 待機ゆらぎ・1 ティックの上限 |
+| `[expectations]` | `live_interval_min_ms` / `live_interval_max_ms` | live 取得の乱数間隔 |
 
 `--config <path>` で差し替えられる。
 
 **注意**: `[expectations] cdx_interval_ms` は既定 6000。Wayback の CDX は 1.5 秒間隔で叩くと HTTP 000 が約 2 分続く（実測）。下げないこと。
+
+**ブラウザ取得の注意**:
+- `browser_sources` の未知の名前や `live_interval_min_ms > live_interval_max_ms` は読み込み時にエラーになる（起動時 fail-fast）
+- `browser_chromium` の既定は duet3 に合わせ `/usr/bin/chromium`。dev は `/usr/bin/google-chrome` に上書きする
+- `browser_sources = []` で従来の reqwest 経路に戻る（再ビルド不要のロールバック）
+- ブラウザ取得は 1 件あたり十数秒（JS チャレンジ通過待ち）かかる。1 ティックの目安は 6 件で 2〜5 分
+- **タイムアウト**: 1 回の取得全体を `browser_nav_timeout_sec + browser_settle_ms_max + 5 秒`（既定 47.5 秒）で
+  打ち切る。CDP の各呼び出しも残り時間で打ち切り、ハングしたら `Err`（当該ユニットは failed）
+- **リトライ**: Zacks（`zacks`）はブラウザ経路でも `zacks_retry` 回まで再試行する（Err / status != 200）。
+  最悪 1 ユニット `(zacks_retry + 1) × 47.5 秒`。`browser_batch_units=6` は tick の 30 分に収まる想定
+- **新文書の紐付け**: `Page.navigate` の `frameId` / `loaderId` を使い、status はメインフレームかつ
+  期待 loaderId の `Network.responseReceived` だけを採用。ready 評価は `Page.frameNavigated` と
+  `location.href` の一致で新文書のコミットを確かめてから行う（前銘柄の DOM を読まない）
+- `Page.javascriptDialogOpening` は `Page.handleJavaScriptDialog` で閉じる
 
 RSS レーンの設定は `config.toml` ではなく `feeds.toml` にある
 （`data_dir` / 待機時間 / 上限 / `[[feed]]` の一覧）。`config.toml` を変える必要はない。
@@ -266,7 +302,14 @@ RSS レーンの設定は `config.toml` ではなく `feeds.toml` にある
 cargo test
 ```
 
-280 件。`src/expectations/fixtures/` に実ページ・実 JSON を置いており、ネットワークなしでパーサを検証できる。
+296 件（+ `#[ignore]` の実機テスト 2 件）。`src/expectations/fixtures/` に実ページ・実 JSON を置いており、ネットワークなしでパーサを検証できる。
+`#[ignore]` の実機テストは Xvfb + Chromium で実際に取得する（2 本は同じディスプレイを共有するため
+テスト内ロックで直列実行される）。`cargo test browser -- --ignored --nocapture` で両方走る。
+- `expectations::browser::tests::fetches_zacks_and_nasdaq_with_headed_browser`:
+  Zacks/Nasdaq を取得してパースし、close 後にプロセスが残らないことを確認
+- `expectations::browser::tests::consecutive_fetches_of_same_source_use_new_document`:
+  同じ Zacks を AAPL → MSFT の順に 2 回取得し、2 回目が前銘柄の body を使わないことを確認
+実行例（dev）: `ARTICLE_COLLECTOR_BROWSER_CHROMIUM=/usr/bin/google-chrome cargo test --release browser -- --ignored --nocapture`
 `feeds` のテストは RSS/Atom のパース・URL 正規化・本文抽出・charset（Shift_JIS）・状態の剪定を
 ネットワークなしで検証する。
 

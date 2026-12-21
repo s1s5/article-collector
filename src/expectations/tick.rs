@@ -107,19 +107,24 @@ pub fn run_tick(cfg: &ExpectationsCfg, opts: &TickOptions) -> Result<TickReport>
     let runtime = tokio::runtime::Runtime::new().context("create tokio runtime")?;
     let mut fetcher = live::Fetcher::new(
         Path::new(&cfg.raw_dir),
-        StdDuration::from_millis(cfg.fetch_interval_ms),
+        StdDuration::from_millis(cfg.live_interval_min_ms),
+        StdDuration::from_millis(cfg.live_interval_max_ms),
         StdDuration::from_secs(cfg.http_timeout_sec),
         cfg.zacks_retry,
+        live::BrowserConfig::from_cfg(cfg),
     )?;
 
-    run_tick_at(cfg, opts, today, naive, |market, ticker, source| {
+    let result = run_tick_at(cfg, opts, today, naive, |market, ticker, source| {
         runtime.block_on(async {
             match market {
                 Market::Us => fetcher.fetch(source, ticker).await,
                 Market::Jp => fetcher.fetch_tyo(source, ticker).await,
             }
         })
-    })
+    });
+    // D3: tick 終了時にブラウザセッションを必ず停止する（Err で抜けた経路でも通す）。
+    runtime.block_on(fetcher.shutdown());
+    result
 }
 
 /// テスト用に日付・時刻・取得関数を差し替えた本体。
@@ -227,8 +232,35 @@ where
         }
 
         let mut ran = 0_usize;
-        for (ticker, source) in pending {
+        let shuffled = shuffle(&mut pending, &mut rand::rng());
+        let browser_sources: BTreeSet<live::Source> = live::BrowserConfig::from_cfg(cfg).sources;
+        let selected = select_units(shuffled, &browser_sources, cfg.browser_batch_units);
+        let browser_selected = selected
+            .iter()
+            .filter(|(_, source)| browser_sources.contains(source))
+            .count();
+        let deferred = pending.len().saturating_sub(selected.len());
+        // S4.3: ブラウザ取得時間と待機が追える 1 行。
+        eprintln!(
+            "tick {}: pending {} / selected {} (browser {} / batch_cap {}) / deferred {}",
+            market.name(),
+            pending.len(),
+            selected.len(),
+            browser_selected,
+            cfg.browser_batch_units,
+            deferred,
+        );
+        for (ticker, source) in selected {
+            let fetch_started = Instant::now();
             let result = fetch(*market, &ticker, source);
+            let fetch_elapsed = fetch_started.elapsed();
+            eprintln!(
+                "tick {} {} {}: fetch {:.1} s",
+                market.name(),
+                ticker,
+                source.as_str(),
+                fetch_elapsed.as_secs_f64()
+            );
             let (status, http, error) = match result {
                 Ok(fetched) => {
                     let http = i64::from(fetched.http_status);
@@ -342,6 +374,42 @@ where
         report.new_points
     );
     Ok(report)
+}
+
+/// 未完了ユニットを Fisher–Yates でシャッフルする（D5）。
+///
+/// `pending` を消費してシャッフル済みの Vec を返す。同じ入力でも毎回順が変わる。
+pub fn shuffle<'a, T>(items: &'a mut [T], rng: &mut impl rand::Rng) -> &'a mut [T] {
+    for i in (1..items.len()).rev() {
+        let j = rng.random_range(0..=i);
+        items.swap(i, j);
+    }
+    items
+}
+
+/// シャッフル済みの `pending` から、今回実行する分を選ぶ。
+///
+/// browser 対象ユニットは先頭から `browser_batch_units` 件まで（0 は無制限）。
+/// 非 browser ユニットは上限を掛けない（従来どおり全部実行）。
+/// 返す順序は「シャッフル順のまま」。
+fn select_units(
+    pending: &[(String, live::Source)],
+    browser_sources: &BTreeSet<live::Source>,
+    browser_batch_units: usize,
+) -> Vec<(String, live::Source)> {
+    let mut selected = Vec::with_capacity(pending.len());
+    let mut browser_taken = 0_usize;
+    for (ticker, source) in pending {
+        let is_browser = browser_sources.contains(source);
+        if is_browser {
+            if browser_batch_units > 0 && browser_taken >= browser_batch_units {
+                continue;
+            }
+            browser_taken += 1;
+        }
+        selected.push((ticker.clone(), *source));
+    }
+    selected
 }
 
 /// `--report` / `--dry-run`。**DB を書き換えない。**
@@ -975,6 +1043,73 @@ mod tests {
         drop(first);
         assert!(TickLock::acquire(&path).is_ok(), "解放後は取得できる");
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// S4: browser 対象 10 件・batch 3 で 3 件だけ選ばれる。集合は毎回同じではない。
+    #[test]
+    fn browser_batch_selects_at_most_cap_and_is_not_fixed() {
+        let pending: Vec<(String, live::Source)> = (0..10)
+            .map(|i| (format!("t{i}"), live::Source::Zacks))
+            .collect();
+        let browser_sources: BTreeSet<live::Source> = [live::Source::Zacks].into_iter().collect();
+        let mut rng = rand::rng();
+
+        let mut sets = BTreeSet::new();
+        for _ in 0..50 {
+            let mut order = pending.clone();
+            let shuffled = shuffle(&mut order, &mut rng);
+            let selected = select_units(shuffled, &browser_sources, 3);
+            assert_eq!(selected.len(), 3, "batch 3 で 3 件だけ");
+            let set: Vec<String> = selected.into_iter().map(|(ticker, _)| ticker).collect();
+            sets.insert(set.join(","));
+        }
+        assert!(sets.len() > 1, "選ばれる集合が毎回同じ: {sets:?}");
+
+        // 非 browser は上限を掛けない
+        let mixed: Vec<(String, live::Source)> = (0..4)
+            .map(|i| (format!("s{i}"), live::Source::StockAnalysis))
+            .chain((0..10).map(|i| (format!("z{i}"), live::Source::Zacks)))
+            .collect();
+        let selected = select_units(&mixed, &browser_sources, 3);
+        assert_eq!(selected.len(), 4 + 3);
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|(_, source)| *source == live::Source::StockAnalysis)
+                .count(),
+            4
+        );
+
+        // 0 は無制限
+        assert_eq!(select_units(&pending, &browser_sources, 0).len(), 10);
+        // browser_sources が空なら全部（上限無関係）
+        let none: BTreeSet<live::Source> = BTreeSet::new();
+        assert_eq!(select_units(&pending, &none, 3).len(), 10);
+    }
+
+    /// pending 0 件なら fetch は 0 回（既存動作と同じ）。
+    #[test]
+    fn empty_pending_runs_nothing() -> Result<()> {
+        let cfg = ExpectationsCfg {
+            browser_sources: Vec::new(),
+            ..temp_cfg("tick-empty-pending")
+        };
+        let today = date(2026, 11, 10);
+        // 空の us_tickers は「対象ティッカーが空」でスキップされるので、
+        // 既存テストで作る「実行済み」状態を使う。
+        run_tick_at(&cfg, &us_options(), today, at(today, 9), |_, _, source| {
+            Ok(fetched(source, 200))
+        })?;
+        let calls = Cell::new(0_usize);
+        let report = run_tick_at(&cfg, &us_options(), today, at(today, 10), |_, _, source| {
+            calls.set(calls.get() + 1);
+            Ok(fetched(source, 200))
+        })?;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(report.markets[0].units_run, 0);
+        assert_eq!(report.markets[0].status, "ok");
+        let _ = std::fs::remove_dir_all(Path::new(&cfg.db_path).parent().expect("parent"));
         Ok(())
     }
 }

@@ -1,8 +1,9 @@
 //! 日次スナップショットの取得（L0 キャッシュ）。
 //!
 //! 米国は 4 ソースを 1 銘柄ずつ順に叩く。**間隔はソースをまたいで空ける**
-//! （`fetch_interval_ms`）。Zacks は 403 を返すことがあるため、
-//! `zacks_retry` 回までリトライする。それでも駄目なら同じ銘柄の
+//! （`live_interval_min_ms..live_interval_max_ms` の一様乱数。固定間隔は使わない）。
+//! Zacks は 403 を返すことがあるため、`zacks_retry` 回までリトライする
+//! （reqwest 経路・ブラウザ経路のどちらも同じ）。それでも駄目なら同じ銘柄の
 //! `nasdaq_ef` が代替になる（4 ソースは独立に取得するので、
 //! 1 ソースの失敗で他が止まることはない）。
 //!
@@ -22,6 +23,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use regex::Regex;
 
+use crate::expectations::browser::BrowserSession;
+
 /// ブラウザに近い UA。Zacks は既定 UA だと 403 になりやすい（実測）。
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
      AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -37,7 +40,7 @@ pub const FORBIDDEN_HOSTS: [&str; 3] = [
 ];
 
 /// 日次で取得するソース。`as_str` が `raw_snapshot.source` の値になる。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
     Zacks,
     NasdaqEarningsForecast,
@@ -136,17 +139,69 @@ pub struct Fetcher {
     client: reqwest::Client,
     /// 保存は呼び出し側（`snapshot_one`）が行う。ここでは使わない。
     _raw_dir: PathBuf,
-    interval: Duration,
+    /// live 取得の待機（一様乱数 `[min, max]`）。`throttle` が使う。
+    interval_min: Duration,
+    interval_max: Duration,
     zacks_retry: u32,
     last_fetch: Option<Instant>,
+    /// このリクエストをブラウザ経路で取るか（`browser_sources`）。
+    browser: BrowserConfig,
+    /// ブラウザセッションは最初に必要になった時だけ起動する（D3）。
+    browser_session: Option<BrowserSession>,
+}
+
+/// ブラウザ経路の設定と、`Source -> 使うか` の判定を持つ。
+///
+/// `live.rs` は `config.rs` の型を直接知らない（循環を避けるため）。
+#[derive(Debug, Clone)]
+pub struct BrowserConfig {
+    pub sources: std::collections::BTreeSet<Source>,
+    pub display: String,
+    pub chromium: String,
+    pub nav_timeout: Duration,
+    pub settle_min_ms: u64,
+    pub settle_max_ms: u64,
+    pub raw_dir: PathBuf,
+}
+
+impl BrowserConfig {
+    pub fn is_browser_source(&self, source: Source) -> bool {
+        self.sources.contains(&source)
+    }
+
+    /// `config.toml` の `[expectations]` から作る。未知の名前は読み込み時に
+    /// `config::validate` が弾いているので、ここでは無視する。
+    pub fn from_cfg(cfg: &crate::config::ExpectationsCfg) -> Self {
+        let sources = cfg
+            .browser_sources
+            .iter()
+            .filter_map(|name| {
+                ALL_SOURCES
+                    .iter()
+                    .copied()
+                    .find(|source| source.as_str() == name.trim())
+            })
+            .collect();
+        Self {
+            sources,
+            display: cfg.browser_display.clone(),
+            chromium: cfg.browser_chromium.clone(),
+            nav_timeout: Duration::from_secs(cfg.browser_nav_timeout_sec),
+            settle_min_ms: cfg.browser_settle_ms_min,
+            settle_max_ms: cfg.browser_settle_ms_max,
+            raw_dir: PathBuf::from(&cfg.raw_dir),
+        }
+    }
 }
 
 impl Fetcher {
     pub fn new(
         raw_dir: impl Into<PathBuf>,
-        interval: Duration,
+        interval_min: Duration,
+        interval_max: Duration,
         timeout: Duration,
         zacks_retry: u32,
+        browser: BrowserConfig,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
@@ -157,20 +212,45 @@ impl Fetcher {
         Ok(Self {
             client,
             _raw_dir: raw_dir.into(),
-            interval,
+            interval_min,
+            interval_max,
             zacks_retry,
             last_fetch: None,
+            browser,
+            browser_session: None,
         })
+    }
+
+    /// `source` が browser 対象なら `true`。tick はこれで振り分ける。
+    pub fn is_browser_source(&self, source: Source) -> bool {
+        self.browser.is_browser_source(source)
+    }
+
+    /// ブラウザセッションがあれば閉じる（tick 終了時に 1 回呼ぶ。D3）。
+    pub async fn shutdown(&mut self) {
+        if let Some(mut session) = self.browser_session.take() {
+            session.close().await;
+        }
     }
 
     /// 1 ソースを取得する（米国）。
     ///
     /// - 2xx 以外でも body を保存して返す（呼び出し側が `parse_status='failed'`
     ///   として記録する）。
-    /// - Zacks だけ `zacks_retry` 回まで再試行する。
+    /// - Zacks だけ `zacks_retry` 回まで再試行する（ブラウザ経路も同じ）。
+    /// - ブラウザ経路は 1 回の取得が `browser::fetch_timeout` で打ち切られるので、
+    ///   1 ユニットの最悪時間は `(zacks_retry + 1) * fetch_timeout + throttle`。
+    ///   tick の `TimeoutStartSec=1800` を超えないよう `browser_batch_units` は
+    ///   `zacks_retry` と合わせて決める。
     pub async fn fetch(&mut self, source: Source, ticker: &str) -> Result<Fetched> {
         let url = source.url(ticker);
-        self.fetch_url(source, ticker, url).await
+        if is_forbidden_url(&url) {
+            anyhow::bail!("日次レーンでは取得禁止のホスト: {url}");
+        }
+        if self.is_browser_source(source) {
+            return self.fetch_with_retry(source, ticker, &url, true).await;
+        }
+        self.fetch_with_retry(source, ticker, &url, false).await
     }
 
     /// 1 ソースを取得する（東証）。`supports_tyo` が false のソースはエラー。
@@ -178,10 +258,18 @@ impl Fetcher {
         let url = source
             .url_tyo(code)
             .with_context(|| format!("{} は東証に未対応", source.as_str()))?;
-        self.fetch_url(source, code, url).await
+        self.fetch_with_retry(source, code, &url, false).await
     }
 
-    async fn fetch_url(&mut self, source: Source, ticker: &str, url: String) -> Result<Fetched> {
+    /// `use_browser` ならブラウザ経路、そうでなければ reqwest 経路で取得する。
+    /// どちらも Zacks だけ `zacks_retry` 回まで再試行する（Err / status != 200）。
+    async fn fetch_with_retry(
+        &mut self,
+        source: Source,
+        ticker: &str,
+        url: &str,
+        use_browser: bool,
+    ) -> Result<Fetched> {
         let retries = if source == Source::Zacks {
             self.zacks_retry
         } else {
@@ -191,7 +279,12 @@ impl Fetcher {
 
         for attempt in 1..=attempts {
             self.throttle().await;
-            match self.request(source, &url).await {
+            let result = if use_browser {
+                self.fetch_browser_once(source, url).await
+            } else {
+                self.request(source, url).await
+            };
+            match result {
                 Ok(fetched) if fetched.http_status == 200 => return Ok(fetched),
                 Ok(fetched) => {
                     if attempt == attempts {
@@ -247,15 +340,64 @@ impl Fetcher {
         })
     }
 
+    /// ブラウザ経路の 1 回分（throttle とリトライは呼び出し側の `fetch_with_retry`）。
+    async fn fetch_browser_once(&mut self, source: Source, url: &str) -> Result<Fetched> {
+        let started = Instant::now();
+        if self.browser_session.is_none() {
+            // 起動失敗は `BrowserSession::start` 内で子プロセスを落としている。
+            let session = BrowserSession::start(&self.browser).await?;
+            self.browser_session = Some(session);
+            eprintln!("browser: 起動 {:.1} s", started.elapsed().as_secs_f64());
+        }
+        let result = {
+            let Some(session) = self.browser_session.as_mut() else {
+                anyhow::bail!("browser session が無い");
+            };
+            session.fetch(source, url).await
+        };
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                // セッションが壊れた（CDP がタイムアウトで途中の応答待ちのまま等）なら
+                // 次の試行・次のユニットのために閉じて捨てる。次回は作り直す。
+                if let Some(mut broken) = self.browser_session.take() {
+                    broken.close().await;
+                }
+                return Err(error);
+            }
+        };
+        Ok(Fetched {
+            source,
+            url: url.to_owned(),
+            body: page.body,
+            http_status: page.http_status,
+        })
+    }
+
     async fn throttle(&mut self) {
         if let Some(previous) = self.last_fetch {
+            let wait = draw_interval_ms(
+                self.interval_min.as_millis() as u64,
+                self.interval_max.as_millis() as u64,
+                &mut rand::rng(),
+            );
             let elapsed = previous.elapsed();
-            if elapsed < self.interval {
-                tokio::time::sleep(self.interval - elapsed).await;
+            let interval = Duration::from_millis(wait);
+            if elapsed < interval {
+                tokio::time::sleep(interval - elapsed).await;
             }
         }
         self.last_fetch = Some(Instant::now());
     }
+}
+
+/// `min..=max` の一様乱数を ms で返す。純関数なのでテストしやすい。
+/// `min > max` のときは `min` を返す（`config.rs` が読み込み時に弾くが、防御する）。
+pub fn draw_interval_ms(min: u64, max: u64, rng: &mut impl rand::Rng) -> u64 {
+    if min >= max {
+        return min;
+    }
+    rng.random_range(min..=max)
 }
 
 /// `url` のホストが [`FORBIDDEN_HOSTS`] なら `true`。
@@ -644,5 +786,46 @@ mod tests {
             "https://finance.yahoo.com/quote/AAPL/analysis"
         ));
         assert!(!is_forbidden_url("https://stockanalysis.com/stocks/aapl/"));
+    }
+
+    /// S1: 1000 回サンプルが全件 `[min,max]` 内、かつ全部同じ値ではない。
+    #[test]
+    fn draw_interval_ms_is_in_range_and_varies() {
+        let mut rng = rand::rng();
+        let draws: Vec<u64> = (0..1000)
+            .map(|_| draw_interval_ms(3000, 15000, &mut rng))
+            .collect();
+        assert!(draws.iter().all(|&v| (3000..=15000).contains(&v)));
+        let first = draws[0];
+        assert!(draws.iter().any(|&v| v != first), "全部同じ値になっている");
+    }
+
+    #[test]
+    fn draw_interval_ms_handles_equal_or_inverted_bounds() {
+        let mut rng = rand::rng();
+        assert_eq!(draw_interval_ms(500, 500, &mut rng), 500);
+        assert_eq!(draw_interval_ms(900, 100, &mut rng), 900);
+    }
+
+    /// `browser_sources=[]` なら全部 reqwest 経路（`is_browser_source` が false）。
+    #[test]
+    fn empty_browser_sources_disables_browser() {
+        let cfg = crate::config::ExpectationsCfg {
+            browser_sources: Vec::new(),
+            ..crate::config::ExpectationsCfg::default()
+        };
+        let browser = BrowserConfig::from_cfg(&cfg);
+        for source in ALL_SOURCES {
+            assert!(!browser.is_browser_source(source));
+        }
+    }
+
+    #[test]
+    fn browser_config_maps_default_sources() {
+        let browser = BrowserConfig::from_cfg(&crate::config::ExpectationsCfg::default());
+        assert!(browser.is_browser_source(Source::Zacks));
+        assert!(browser.is_browser_source(Source::NasdaqEarningsForecast));
+        assert!(browser.is_browser_source(Source::NasdaqEstimateMomentum));
+        assert!(!browser.is_browser_source(Source::StockAnalysis));
     }
 }

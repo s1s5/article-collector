@@ -52,6 +52,22 @@ zacks_retry       = 2
 # tick_not_before = "15:30"
 tick_max_attempts = 3
 raw_retention_days = 90
+# --- 日次スナップショットのブラウザ取得（headed Chromium on Xvfb）と間隔のランダム化 ---
+# 2026-12-06 以降 Zacks は Incapsula の JS チャレンジ、Nasdaq API は本文が返らない。
+# headed Chromium なら両方取得できる（headless / curl / reqwest は失敗）。
+# [] で従来の HTTP 経路に戻る（再ビルド不要でロールバックできる）。
+browser_sources = ["zacks", "nasdaq_ef", "nasdaq_em"]
+browser_display = ":98"
+# duet3 の既定は /usr/bin/chromium。dev など別名の場合は環境に合わせて変更する。
+browser_chromium = "/usr/bin/chromium"
+browser_nav_timeout_sec = 45
+browser_settle_ms_min = 300
+browser_settle_ms_max = 2500
+# 1 ティックでブラウザ経路に回すユニット数（0 は無制限）。
+browser_batch_units = 6
+# live 取得の待機（一様乱数 [min, max] ms）。固定間隔をやめてばらつかせる。
+live_interval_min_ms = 3000
+live_interval_max_ms = 15000
 # 04-free-path.md §2.2 と同じ 30 銘柄
 us_tickers = ["aapl","axp","ba","bac","cat","csco","cvx","dis","ge","gs",
               "hd","ibm","intc","jnj","jpm","ko","mcd","mmm","mrk","msft",

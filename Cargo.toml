@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 rig-core = { version = "0.45", features = ["reqwest"] }
 reqwest = { version = "0.13", features = ["json"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "fs", "process", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -23,3 +23,7 @@ scraper = "0.22"
 flate2 = "1"
 libc = "0.2"
 feed-rs = "3"
+# 日次スナップショットのブラウザ取得（CDP over WebSocket）と間隔の乱数化。
+# どちらも Cargo.lock に既存のバージョンを使う。
+tokio-tungstenite = "0.29"
+rand = "0.9"

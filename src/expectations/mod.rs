@@ -6,6 +6,7 @@
 //! P2 で動くのは `init` / `status` / `backfill --ticker <US 銘柄>`。
 //! P4 で `snapshot --market us`、P6 で `snapshot --market jp`（東証）が動く。
 
+pub mod browser;
 pub mod db;
 pub mod derive;
 pub mod live;
@@ -460,14 +461,15 @@ pub fn run_snapshot(cfg: &ExpectationsCfg, market: &str) -> Result<()> {
         .to_string();
 
     let runtime = tokio::runtime::Runtime::new().context("create tokio runtime")?;
-    runtime.block_on(async {
-        let mut fetcher = live::Fetcher::new(
-            &cfg.raw_dir,
-            Duration::from_millis(cfg.fetch_interval_ms),
-            Duration::from_secs(cfg.http_timeout_sec),
-            cfg.zacks_retry,
-        )?;
-
+    let mut fetcher = live::Fetcher::new(
+        &cfg.raw_dir,
+        Duration::from_millis(cfg.live_interval_min_ms),
+        Duration::from_millis(cfg.live_interval_max_ms),
+        Duration::from_secs(cfg.http_timeout_sec),
+        cfg.zacks_retry,
+        live::BrowserConfig::from_cfg(cfg),
+    )?;
+    let result = runtime.block_on(async {
         for market in &markets {
             let tickers = market.tickers(cfg);
             if tickers.is_empty() {
@@ -530,8 +532,12 @@ pub fn run_snapshot(cfg: &ExpectationsCfg, market: &str) -> Result<()> {
             }
             summary.report(*market, tickers.len());
         }
+        // `shutdown()` は Err で抜けた経路でも呼ぶ（下の result の外で実行する）。
         Ok::<(), anyhow::Error>(())
-    })?;
+    });
+    // D3: snapshot 終了時にブラウザセッションを必ず停止する。
+    runtime.block_on(fetcher.shutdown());
+    result?;
 
     Ok(())
 }

@@ -12,3 +12,12 @@ ExecStart=/home/shogo/projects/s1s5/article-collector/scripts/daily_snapshot.sh
 Nice=10
 # 1 ティックの上限。通常は 5〜8 分、リトライ込みでも 20 分に収める。
 TimeoutStartSec=1800
+# ブラウザ（Chromium）を含む子プロセスのメモリ上限（D9）。
+# duet3 は available 1.0〜1.4GB で postgres / openclaw と同居。上限が無いと
+# OOM killer が他プロセスを巻き込むので、cgroup でこのユニットに閉じ込める。
+# 超えたらこのユニット内のプロセスだけが cgroup OOM で落ちる（tick は failed 記録）。
+MemoryHigh=600M
+MemoryMax=900M
+MemorySwapMax=1G
+OOMPolicy=continue
+TasksMax=256
